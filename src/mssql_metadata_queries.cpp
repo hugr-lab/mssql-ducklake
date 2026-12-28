@@ -5,6 +5,7 @@
 #include <mutex>
 #include "duckdb/storage/object_cache.hpp"
 #include "mssql_metadata_internal.hpp"
+#include "mssql_catalog_registry.hpp"
 
 #include "common/ducklake_types.hpp"
 #include "common/ducklake_util.hpp"
@@ -721,6 +722,28 @@ constexpr idx_t STATS_CACHE_MAX_REREADS = 64;
 
 } // namespace
 
+CacheUsage GlobalStatsUsage(ObjectCache &cache, idx_t oid) {
+	CacheUsage usage;
+	auto entry = cache.Get<MSSQLGlobalStatsEntry>(GlobalStatsKey(oid));
+	if (!entry) {
+		return usage;
+	}
+	std::lock_guard<std::mutex> guard(entry->lock);
+	usage.entries = entry->tables.size();
+	usage.bytes = sizeof(*entry);
+	for (auto &table : entry->tables) {
+		// the tree's node: its key and value, three pointers and the color
+		usage.bytes += sizeof(table) + 4 * sizeof(void *);
+		auto &columns = table.second.column_stats;
+		usage.bytes += columns.capacity() * sizeof(DuckLakeGlobalColumnStatsInfo);
+		for (auto &column : columns) {
+			usage.bytes +=
+			    StringHeapBytes(column.min_val) + StringHeapBytes(column.max_val) + StringHeapBytes(column.extra_stats);
+		}
+	}
+	return usage;
+}
+
 //! DuckLake's global stats query narrowed to one table: upstream dropped its own table filter, so it
 //! goes in before the ORDER BY its builder ends with - and a builder that no longer ends that way
 //! fails here rather than reading every table's stats as one table's.
@@ -745,7 +768,7 @@ vector<DuckLakeGlobalStatsInfo> MSSQLMetadataManager::GetGlobalTableStats(DuckLa
 		return DuckLakeMetadataManager::GetGlobalTableStats(snapshot);
 	}
 	auto &cache = ObjectCache::GetObjectCache(*client_context);
-	auto key = StringUtil::Format("mssql_ducklake:global_stats:%llu", transaction.GetCatalog().GetAttached().oid);
+	auto key = GlobalStatsKey(transaction.GetCatalog().GetAttached().oid);
 	auto entry = cache.GetOrCreate<MSSQLGlobalStatsEntry>(key);
 	const bool v1_1 = transaction.GetCatalog().SupportsV1_1Metadata();
 

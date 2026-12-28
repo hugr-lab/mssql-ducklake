@@ -84,7 +84,7 @@ int64_t LengthOf(LengthClass length_class, const CatalogLengths &lengths);
 string VarcharOf(int64_t length);
 
 //! What the ATTACH that created `db` asked for in META_LIMITS (nothing given: there was none).
-CatalogLengths RequestedLengths(const AttachedDatabase &db);
+CatalogLengths RequestedLengths(AttachedDatabase &db);
 
 //! Wraps DuckLake's ATTACH so that META_LIMITS is taken out of the options on the way in: kept for
 //! the attached database, and not forwarded - DuckLake would pass it on to the metadata database's

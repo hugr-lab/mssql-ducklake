@@ -180,6 +180,22 @@ test-integration-fast-path:
 	build/release/test/unittest '$(PROJ_DIR)test/sql/integration/*' 2>&1 | tee build/integration-fast-path.log
 	scripts/ci/assert_ran.sh build/integration-fast-path.log 1 1 'require-env MSSQL_DUCKLAKE_TEST_DSN'
 
+# specs/026 D1: the built loadable, in a host with an allocator of its own. Needs a release build, no server.
+# The host links DuckDB statically; GNU ld wants the archives, which refer to each other, in a group.
+.PHONY: test-allocator
+ALLOCATOR_TEST_LIBS = build/release/src/libduckdb_static.a $(shell find build/release/third_party -name '*.a')
+ifeq ($(shell uname -s),Darwin)
+ALLOCATOR_TEST_LINK = $(ALLOCATOR_TEST_LIBS)
+else
+ALLOCATOR_TEST_LINK = -Wl,--start-group $(ALLOCATOR_TEST_LIBS) -Wl,--end-group -ldl -lpthread
+endif
+test-allocator:
+	@test -f build/release/src/libduckdb_static.a || { echo "build first: GEN=ninja make"; exit 1; }
+	@mkdir -p build/test
+	$(CXX) -std=c++17 -pthread -Wno-deprecated-declarations -I duckdb/src/include \
+	    test/cpp/test_loadable_allocator.cpp $(ALLOCATOR_TEST_LINK) -o build/test/test_loadable_allocator
+	build/test/test_loadable_allocator "$$(mktemp -d)"
+
 .PHONY: vcpkg-setup
 vcpkg-setup:
 	@test -d vcpkg || git clone https://github.com/microsoft/vcpkg.git vcpkg
