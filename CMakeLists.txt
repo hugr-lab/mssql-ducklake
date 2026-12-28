@@ -59,6 +59,7 @@ set(EXTENSION_SOURCES
     src/mssql_catalog_rows.cpp
     src/mssql_host_allocator.cpp
     src/mssql_load_gate.cpp
+    src/mssql_stats_store.cpp
     ${ALL_OBJECT_FILES})
 
 build_static_extension(${TARGET_NAME} ${EXTENSION_SOURCES})

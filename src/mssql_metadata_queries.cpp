@@ -6,6 +6,8 @@
 #include "duckdb/storage/object_cache.hpp"
 #include "mssql_metadata_internal.hpp"
 #include "mssql_catalog_registry.hpp"
+#include "mssql_stats_store.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
 
 #include "common/ducklake_types.hpp"
 #include "common/ducklake_util.hpp"
@@ -688,7 +690,8 @@ namespace {
 
 //! Every table's global stats as of `as_of`, the last snapshot whose changes they include. Kept in the
 //! instance's object cache under the attached database's oid (never reused within an instance), and
-//! shared by its transactions - under `lock`, since one brings it up to date for all.
+//! shared by its transactions - under `lock`, since one brings it up to date for all. The stats are in the buffer
+//! pool's memory (specs/026): DuckDB counts them, may drop the entry for the memory and may refuse it more.
 class MSSQLGlobalStatsEntry : public ObjectCacheEntry {
 public:
 	static string ObjectType() {
@@ -697,25 +700,17 @@ public:
 	string GetObjectType() override {
 		return ObjectType();
 	}
-	//! evictable, at a rough size: an evicted entry costs one full read, and an ATTACH/DETACH cycle
-	//! must not leave a map behind for the life of the instance
+	//! evictable, at the weight of this object: the stats are counted by the allocator that gave them
 	optional_idx GetEstimatedCacheMemory() const override {
-		return optional_idx(estimated_bytes.load());
+		return optional_idx(sizeof(*this));
 	}
+	//! Taken before the object cache's own lock, never after it: an allocation under this one may evict.
 	std::mutex lock;
-	bool loaded = false;
 	idx_t as_of = 0;
-	map<TableIndex, DuckLakeGlobalStatsInfo> tables;
-	std::atomic<idx_t> estimated_bytes {1024};
+	//! nothing until loaded: this constructor runs under the object cache's lock, where an allocation that evicts
+	//! would wait for itself
+	unique_ptr<GlobalStatsStore> tables;
 };
-
-idx_t EstimateStatsBytes(const map<TableIndex, DuckLakeGlobalStatsInfo> &tables) {
-	idx_t bytes = 1024;
-	for (auto &table : tables) {
-		bytes += 128 + table.second.column_stats.size() * 160;
-	}
-	return bytes;
-}
 
 //! A commit since the cached state touched more tables than this: read everything instead.
 constexpr idx_t STATS_CACHE_MAX_REREADS = 64;
@@ -729,17 +724,10 @@ CacheUsage GlobalStatsUsage(ObjectCache &cache, idx_t oid) {
 		return usage;
 	}
 	std::lock_guard<std::mutex> guard(entry->lock);
-	usage.entries = entry->tables.size();
 	usage.bytes = sizeof(*entry);
-	for (auto &table : entry->tables) {
-		// the tree's node: its key and value, three pointers and the color
-		usage.bytes += sizeof(table) + 4 * sizeof(void *);
-		auto &columns = table.second.column_stats;
-		usage.bytes += columns.capacity() * sizeof(DuckLakeGlobalColumnStatsInfo);
-		for (auto &column : columns) {
-			usage.bytes +=
-			    StringHeapBytes(column.min_val) + StringHeapBytes(column.max_val) + StringHeapBytes(column.extra_stats);
-		}
+	if (entry->tables) {
+		usage.entries = entry->tables->Tables();
+		usage.bytes += entry->tables->AllocatedBytes();
 	}
 	return usage;
 }
@@ -773,26 +761,29 @@ vector<DuckLakeGlobalStatsInfo> MSSQLMetadataManager::GetGlobalTableStats(DuckLa
 	auto entry = cache.GetOrCreate<MSSQLGlobalStatsEntry>(key);
 	const bool v1_1 = transaction.GetCatalog().SupportsV1_1Metadata();
 
-	auto answer = [](const map<TableIndex, DuckLakeGlobalStatsInfo> &tables) {
-		vector<DuckLakeGlobalStatsInfo> out;
-		out.reserve(tables.size());
-		for (auto &table : tables) {
-			out.push_back(table.second);
-		}
-		return out;
-	};
-
 	// A snapshot the cache has caught up to is answered from it: what a read would find now is that or newer, and a
 	// commit that builds on stats already behind loses the race for its snapshot id and retries at a newer one. For
 	// the rest one connection at a time reads the server, the others wait and look again (specs/026 D10).
+	auto &retry = load_gates->stats_retry;
 	LoadTurn turn;
 	const auto deadline = LoadGate::Deadline();
+	bool loaded;
+	idx_t base_as_of;
 	while (true) {
+		bool usable;
 		{
 			std::lock_guard<std::mutex> guard(entry->lock);
-			if (entry->loaded && entry->as_of >= snapshot.snapshot_id) {
-				return answer(entry->tables);
+			loaded = entry->tables != nullptr;
+			base_as_of = entry->as_of;
+			if (loaded && base_as_of >= snapshot.snapshot_id) {
+				retry.Served();
+				return entry->tables->Read();
 			}
+			usable = retry.MayUse(loaded);
+		}
+		if (!usable) {
+			turn.End();
+			return DuckLakeMetadataManager::GetGlobalTableStats(snapshot);
 		}
 		if (turn || holds_server_locks) {
 			break;
@@ -806,20 +797,9 @@ vector<DuckLakeGlobalStatsInfo> MSSQLMetadataManager::GetGlobalTableStats(DuckLa
 		}
 	}
 
-	// The cached state, copied out: the round trips below run without the lock, so a transaction
-	// waiting on another's uncommitted rows never holds up those the cache can answer.
-	bool loaded;
-	idx_t base_as_of;
-	map<TableIndex, DuckLakeGlobalStatsInfo> tables;
-	{
-		std::lock_guard<std::mutex> guard(entry->lock);
-		loaded = entry->loaded;
-		base_as_of = entry->as_of;
-		if (loaded) {
-			tables = entry->tables;
-		}
-	}
-
+	// The round trips below run without the lock, so a transaction waiting on another's uncommitted rows never holds
+	// up those the cache can answer. What they read is kept aside until all of it is there.
+	//
 	// The snapshots committed since the cached state, by any node: their changes say which tables'
 	// stats moved. A gap in the ids (expired changes), a change this build cannot read, or too many
 	// tables, and the answer is to read everything - which is what the base does every time.
@@ -827,6 +807,7 @@ vector<DuckLakeGlobalStatsInfo> MSSQLMetadataManager::GetGlobalTableStats(DuckLa
 	set<TableIndex> reread;
 	set<TableIndex> dropped;
 	idx_t last = base_as_of;
+	vector<DuckLakeGlobalStatsInfo> read;
 	if (!full) {
 		string changes_query = StringUtil::Format(
 		    "FROM mssql_scan_unsafe({METADATA_CATALOG_NAME_LITERAL}, 'SELECT snapshot_id, CAST(changes_made AS "
@@ -882,40 +863,80 @@ vector<DuckLakeGlobalStatsInfo> MSSQLMetadataManager::GetGlobalTableStats(DuckLa
 		}
 		auto chunk = latest->Fetch();
 		last = chunk && chunk->size() > 0 ? idx_t(chunk->GetValue(0, 0).GetValue<int64_t>()) : 0;
-		auto all = DuckLakeMetadataManager::GetGlobalTableStats(snapshot);
-		tables.clear();
-		for (auto &table : all) {
-			tables[table.table_id] = table;
-		}
+		read = DuckLakeMetadataManager::GetGlobalTableStats(snapshot);
 	} else {
-		for (auto &table_id : dropped) {
-			tables.erase(table_id);
-		}
 		for (auto &table_id : reread) {
 			auto stats_query = TableGlobalStatsQuery(v1_1, table_id.index);
 			auto result = Query(snapshot, stats_query);
 			auto stats = ParseGlobalTableStats(*result);
 			FillMissingTableSizes(stats, [&](string query) { return Query(snapshot, query); });
-			tables.erase(table_id);
 			for (auto &table : stats) {
-				tables[table.table_id] = table;
+				read.push_back(std::move(table));
 			}
 		}
 	}
 
-	auto out = answer(tables);
-	// Kept only if nobody moved the cache meanwhile: this answer is right for this transaction either
-	// way, and of two updates from the same state the later one is as good as the first.
+	// Another call may have moved the cache meanwhile. A full read replaces what is not newer; a catch-up is applied to
+	// any state between the one it began at and the one it reached, and a state past that answers as it is. Never the
+	// base's query for that reason: in a commit it would read rows other writers have locked. The cache's memory is the
+	// pool's, which may refuse it: a cache never fails a query (specs/026 D6), so then it is given up and the call
+	// answers from the server.
+	bool refused = false;
+	bool answered = false;
+	vector<DuckLakeGlobalStatsInfo> out;
 	{
 		std::lock_guard<std::mutex> guard(entry->lock);
-		if (entry->loaded == loaded && entry->as_of == base_as_of && last >= entry->as_of) {
-			entry->tables = std::move(tables);
-			entry->as_of = last;
-			entry->loaded = true;
-			entry->estimated_bytes = EstimateStatsBytes(entry->tables);
+		const bool usable = full ? !entry->tables || last >= entry->as_of : entry->tables && entry->as_of >= base_as_of;
+		if (usable) {
+			try {
+				if (full) {
+					auto tables =
+					    make_uniq<GlobalStatsStore>(BufferAllocator::Get(transaction.GetCatalog().GetDatabase()));
+					for (auto &table : read) {
+						tables->Put(table);
+					}
+					entry->tables = std::move(tables);
+					entry->as_of = last;
+					retry.Loaded();
+				} else {
+					if (last > entry->as_of) {
+						for (auto &table_id : dropped) {
+							entry->tables->Erase(table_id);
+						}
+						for (auto &table_id : reread) {
+							entry->tables->Erase(table_id);
+						}
+						for (auto &table : read) {
+							entry->tables->Put(table);
+						}
+						entry->as_of = last;
+					}
+					out = entry->tables->Read();
+					answered = true;
+				}
+			} catch (std::exception &error) {
+				if (!IsOutOfMemory(error)) {
+					throw;
+				}
+				entry->tables.reset();
+				entry->as_of = 0;
+				refused = true;
+			}
 		}
 	}
-	return out;
+	if (refused) {
+		retry.Refused();
+		// never under the entry's lock: the object cache's comes second (specs/026 D8)
+		cache.Delete(key);
+	}
+	if (answered) {
+		return out;
+	}
+	if (full) {
+		return read; // right for this transaction, kept or not
+	}
+	turn.End();
+	return DuckLakeMetadataManager::GetGlobalTableStats(snapshot);
 }
 
 } // namespace duckdb

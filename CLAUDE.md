@@ -48,7 +48,9 @@ src/
   mssql_catalog_shape.cpp        # what shapes a catalog: keys, indexes, collations, the database option (004, 006, 012)
   mssql_server_commit.cpp        # phase 2: the commit staged and applied on the server (005)
   mssql_metadata_queries.cpp     # the queries written in T-SQL: the conflict check (007), the read layer (008)
-  mssql_load_gate.cpp            # one connection loads a cache, the others wait (026)
+  mssql_load_gate.cpp            # one connection loads a cache, the others wait; the pause after a refusal (026)
+  mssql_catalog_rows.cpp         # the mirror's rows packed in the buffer pool, and their index (026)
+  mssql_stats_store.cpp          # the global stats in the buffer pool, a block per table (026)
   mssql_catalog_registry.cpp     # what the instance keeps per ATTACH, removed after DETACH (026)
   mssql_catalog_load.cpp         # the catalog load: one T-SQL statement, a mirror per ATTACH, the verify switch (020)
   include/                       # the class header, mssql_metadata_internal.hpp (switches + shared helpers)
@@ -81,7 +83,7 @@ scripts/ci/smoke_load.sh                    # out-of-tree CLI: local-file lake r
 cp -n .env.example .env; make docker-up     # the SQL Server for the integration suite (creates the catalog db)
 make test-integration                       # test/sql/integration/* with the DSN exported; `make test` skips them
 make test-concurrent                        # concurrent writers (specs/007); the one regression sqllogictest cannot express
-make test-one-load                          # many connections, one catalog load; a blocked and an interrupted loader (specs/026 D10)
+make test-one-load                          # many connections, one catalog load; a blocked, an interrupted, a refused loader (specs/026)
 make test-allocator                         # the built loadable in a host with its own allocator (specs/026 D1); no server
 make metadata-log WORKLOAD=w.sql            # every metadata query DuckLake issued over w.sql, by shape, cost and path (specs/008)
 find src \( -name '*.cpp' -o -name '*.hpp' \) | xargs clang-format -i   # pin: clang_format==11.0.1 (pip)

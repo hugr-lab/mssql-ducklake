@@ -1,5 +1,6 @@
 #include "mssql_load_gate.hpp"
 
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/main/client_context.hpp"
 
 namespace duckdb {
@@ -31,6 +32,10 @@ void LoadGate::Leave() {
 		loads++;
 	}
 	ended.notify_all();
+}
+
+bool IsOutOfMemory(const std::exception &error) {
+	return ErrorData(error).Type() == ExceptionType::OUT_OF_MEMORY;
 }
 
 void CacheRetry::Pause() {

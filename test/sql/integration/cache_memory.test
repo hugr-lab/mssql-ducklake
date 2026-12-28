@@ -1,0 +1,131 @@
+# name: test/sql/integration/cache_memory.test
+# description: the catalog mirror and the stats are the buffer pool's memory: counted, given up, back later (specs/026 D3-D6)
+# group: [integration]
+
+require-env MSSQL_DUCKLAKE_TEST_DSN
+
+require parquet
+
+statement ok
+SET autoload_known_extensions = false;
+
+statement ok
+LOAD '__BUILD_DIRECTORY__/extension/mssql/mssql.duckdb_extension';
+
+statement ok
+LOAD '__BUILD_DIRECTORY__/extension/mssql_ducklake/mssql_ducklake.duckdb_extension';
+
+statement ok
+ATTACH '${MSSQL_DUCKLAKE_TEST_DSN}' AS srv (TYPE mssql);
+
+statement ok
+SELECT mssql_exec('srv', '
+DECLARE @sql NVARCHAR(MAX) = N'''';
+SELECT @sql += N''DROP TABLE '' + QUOTENAME(s.name) + N''.'' + QUOTENAME(t.name) + N'';''
+FROM sys.tables t JOIN sys.schemas s ON s.schema_id = t.schema_id WHERE s.name = ''cache_memory'';
+EXEC sp_executesql @sql;
+IF SCHEMA_ID(''cache_memory'') IS NULL EXEC(''CREATE SCHEMA cache_memory'');');
+
+statement ok
+ATTACH 'ducklake:mssql:${MSSQL_DUCKLAKE_TEST_DSN}' AS lake (DATA_PATH '__TEST_DIR__/cache_memory', METADATA_SCHEMA 'cache_memory');
+
+statement ok
+BEGIN;
+
+loop i 0 60
+
+statement ok
+CREATE TABLE lake.t${i} AS SELECT r AS a, 'a string past the inline length ' || r AS b, r / 7 AS c, r % 2 = 0 AS d, DATE '2026-01-01' + r::INTEGER AS e, NULL::VARCHAR AS f FROM range(3) x(r);
+
+endloop
+
+statement ok
+COMMIT;
+
+statement ok
+INSERT INTO lake.t0 SELECT * FROM lake.t1;
+
+query II
+SELECT count(*), max(b) FROM lake.t0;
+----
+6	a string past the inline length 2
+
+# A cache refused its memory is in test/cpp/test_one_load.cpp: DuckLake's own load, which the suite compares every load
+# with, needs more of it than the mirror does.
+
+# counted: the pool's ALLOCATOR memory is what the two caches report, but for their own objects
+# (read by a statement of its own: what a larger one allocates while it runs has the same tag)
+statement ok
+SET VARIABLE allocated = (SELECT memory_usage_bytes FROM duckdb_memory() WHERE tag = 'ALLOCATOR');
+
+query I
+SELECT sum(value::BIGINT) - getvariable('allocated') BETWEEN 0 AND 1024
+FROM mssql_ducklake_catalog_info('lake') WHERE kind = 'cache' AND name LIKE '%_bytes';
+----
+true
+
+query II
+SELECT name, value::BIGINT > 0 FROM mssql_ducklake_catalog_info('lake') WHERE kind = 'cache' AND name NOT LIKE 'attached%' ORDER BY name;
+----
+catalog_mirror_bytes	true
+catalog_mirror_drops	false
+catalog_mirror_rows	true
+global_stats_bytes	true
+global_stats_drops	false
+global_stats_tables	true
+
+# given up: a limit below what they hold drops them
+statement ok
+SET memory_limit = '20KB';
+
+statement ok
+SET memory_limit = '4GB';
+
+query I
+SELECT coalesce((SELECT memory_usage_bytes FROM duckdb_memory() WHERE tag = 'ALLOCATOR'), 0);
+----
+0
+
+query II
+SELECT count(*), max(b) FROM lake.t0;
+----
+6	a string past the inline length 2
+
+statement ok
+INSERT INTO lake.t0 SELECT * FROM lake.t2;
+
+query II
+SELECT count(*), sum(a) FROM lake.t0;
+----
+9	9
+
+query II
+SELECT name, value FROM mssql_ducklake_catalog_info('lake') WHERE kind = 'cache' AND name LIKE '%_drops' ORDER BY name;
+----
+catalog_mirror_drops	1
+global_stats_drops	1
+
+# they come back after the pause, not before
+loop i 0 40
+
+statement ok
+CREATE OR REPLACE TABLE lake.again AS SELECT ${i} AS i;
+
+query I
+SELECT i = ${i} FROM lake.again;
+----
+true
+
+endloop
+
+query II
+SELECT name, value::BIGINT > 0 FROM mssql_ducklake_catalog_info('lake') WHERE kind = 'cache' AND name LIKE '%_bytes' ORDER BY name;
+----
+catalog_mirror_bytes	true
+global_stats_bytes	true
+
+query II
+SELECT name, value FROM mssql_ducklake_catalog_info('lake') WHERE kind = 'cache' AND name LIKE '%_drops' ORDER BY name;
+----
+catalog_mirror_drops	1
+global_stats_drops	1

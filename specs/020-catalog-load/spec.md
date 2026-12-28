@@ -99,7 +99,7 @@ live table and column. Phase B keeps the rows instead.
 - **Where it lives.** In the DuckDB instance's object cache under
   `mssql_ducklake:catalog_mirror:<attached database oid>`, like the stats cache of spec 019 and the
   ready marker. So each ATTACH has its own mirror, and several lakes attached in one process never
-  share one. It is never evicted: losing it costs a full load, and keeping it costs a few MB.
+  share one. It was never evicted; since specs/026 it is in DuckDB's buffer pool, counted and evictable.
 - **Locking.** It is guarded by its own mutex. Round trips run without it, and the assembly at a
   snapshot runs under it.
 - **Merging.** A row is keyed by its table's key columns and, if versioned, its begin snapshot. A

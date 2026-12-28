@@ -70,6 +70,10 @@ private:
 	optional_ptr<LoadGate> gate;
 };
 
+//! Whether the pool refused memory. Asked of the error's type and not by catching OutOfMemoryException: DuckDB throws
+//! it from its own binary, whose class of that name is not this one's where the loader keeps the two apart (macOS).
+bool IsOutOfMemory(const std::exception &error);
+
 //! When to fill a cache again that DuckDB refused memory or dropped for it (specs/026 D6). Without a pause it would be
 //! read whole, dropped and read again on every use, just when memory is short: the next 16 uses do without it, twice
 //! as many each time it happens again up to 256, and 16 again once a cache has served 256.

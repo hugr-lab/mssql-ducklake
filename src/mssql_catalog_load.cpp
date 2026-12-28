@@ -828,9 +828,13 @@ DuckLakeCatalogInfo MSSQLMetadataManager::LoadCatalog(DuckLakeSnapshot snapshot)
 	};
 	try {
 		merge();
-	} catch (OutOfMemoryException &) {
+	} catch (std::exception &error) {
+		if (!IsOutOfMemory(error)) {
+			throw;
+		}
 		refused = true;
 	}
+	result.reset(); // what a refusal left unread is the pool's memory too, and the read below needs it
 	if (refused) {
 		{
 			std::lock_guard<std::mutex> guard(mirror->lock);
