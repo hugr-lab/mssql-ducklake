@@ -1,6 +1,8 @@
 // specs/026 D10: of the connections that ask for a catalog at once, one reads it from the server. Needs the test SQL
 // Server: many connections of one DuckDB, a lock held on the server and a query interrupted while it waits are out of
-// sqllogictest's reach. The number of loads is read from mssql_ducklake_trace.
+// sqllogictest's reach. The number of loads is read from mssql_ducklake_trace. And D6: a mirror that is refused its
+// memory fails no query. That is here because the suite checks every load against DuckLake's own, which needs more
+// memory than the mirror.
 //
 //   make test-one-load
 #include "duckdb.hpp"
@@ -224,6 +226,124 @@ int main(int argc, char **argv) {
 		       loader_failed ? "was interrupted" : "finished", outcome.failed.load(), CONNECTIONS, loads);
 		CHECK(outcome.failed == 1 && outcome.wrong == 0);
 		CHECK(loads <= 2);
+	}
+
+	// 3. A history larger than the memory limit, of versions long ended: the mirror would hold them all, a load at one
+	// snapshot reads none. Every query is answered, and the history is not read again on every use.
+	{
+		const auto trace = dir + "/trace3";
+		// before the limit: DuckLake's commit of a new table reads the whole history itself
+		for (int i = 0; i < 8; i++) {
+			CHECK(Runs(con, "CREATE TABLE made.more" + std::to_string(i) + "(a BIGINT)"));
+		}
+		CHECK(Runs(con, "SELECT mssql_exec('srv', 'INSERT INTO " + schema +
+		                    ".ducklake_tag (object_id, begin_snapshot, end_snapshot, [key], [value]) "
+		                    "SELECT table_id, begin_snapshot, begin_snapshot + 1, CONCAT(''long'', n), "
+		                    "REPLICATE(''x'', 900) FROM " +
+		                    schema +
+		                    ".ducklake_table CROSS JOIN (SELECT TOP 400 object_id AS n FROM sys.all_objects "
+		                    "ORDER BY object_id) numbers')"));
+		CHECK(Runs(con, "DETACH made"));
+		CHECK(Runs(con, "DETACH fresh"));
+		CHECK(Runs(con, "DETACH blocked"));
+		CHECK(Runs(con, "SET temp_directory = '" + dir + "/spill'"));
+		CHECK(Runs(con, "SET memory_limit = '12MB'"));
+		CHECK(Attach(con, "refused", dir));
+		CHECK(Runs(con, "SELECT mssql_ducklake_trace('refused', '" + trace + "')"));
+		Outcome outcome;
+		AllAsk(cons, "refused", outcome);
+		// every schema version is one more load
+		for (int i = 0; i < 8; i++) {
+			CHECK(Runs(con, "SELECT count(*) FROM refused.t0 AT (VERSION => " + std::to_string(3 + i) + ")"));
+		}
+		CHECK(Runs(con, "INSERT INTO refused.t1 SELECT r, 'v', 0 FROM range(3) x(r)"));
+		auto rows = con.Query("SELECT count(*) FROM refused.t1");
+		CHECK(!rows->HasError() && rows->Fetch()->GetValue(0, 0).ToString() == "3");
+		auto drops = con.Query("SELECT value::BIGINT FROM mssql_ducklake_catalog_info('refused') "
+		                       "WHERE name = 'catalog_mirror_drops'");
+		CHECK(!drops->HasError());
+		const auto refusals = drops->Fetch()->GetValue(0, 0).GetValue<int64_t>();
+		CHECK(Runs(con, "SELECT mssql_ducklake_trace('refused', '')"));
+		const auto loads = CountInTrace(trace, CATALOG_LOAD);
+		printf("refused: %d of %d failed, %d catalog loads, %d times refused\n", outcome.failed.load(), CONNECTIONS,
+		       loads, static_cast<int>(refusals));
+		CHECK(outcome.failed == 0 && outcome.wrong == 0);
+		CHECK(refusals >= 1);
+		CHECK(loads <= 3);
+	}
+
+	// 4. Lifetimes, for a sanitizer to look at: the caches are dropped for the memory, and the lake detached, while
+	// other connections read and write through them. A statement may fail for the memory DuckDB itself lacks or for the
+	// lake that is gone, for nothing else, and no answer is wrong.
+	{
+		CHECK(Runs(con, "SET memory_limit = '4GB'"));
+		CHECK(Runs(con, "DETACH refused"));
+		CHECK(Attach(con, "kept", dir));
+		CHECK(Attach(con, "gone", dir));
+		std::atomic<bool> stop(false);
+		std::atomic<int> answered(0), excused(0), bad(0);
+		auto run = [&](Connection &own, const std::string &sql, const char *expected) {
+			auto result = own.Query(sql);
+			if (result->HasError()) {
+				const auto error = Clean(result->GetError());
+				// the advice DuckDB ends each of its memory errors with; DuckLake wraps what stands before it
+				const bool memory = error.find("Increasing the memory limit") != std::string::npos;
+				// what DuckDB says of a catalog that is not there, asked for AT a version
+				const bool detached = sql.find("gone.") != std::string::npos &&
+				                      (error.find("does not support time travel") != std::string::npos ||
+				                       error.find("\"gone") != std::string::npos);
+				if (memory || detached) {
+					std::this_thread::sleep_for(std::chrono::milliseconds(5));
+					excused++;
+				} else {
+					fprintf(stderr, "%s\n", error.c_str());
+					bad++;
+				}
+			} else if (expected && result->Fetch()->GetValue(0, 0).ToString() != expected) {
+				fprintf(stderr, "wrong answer: %s\n", sql.c_str());
+				bad++;
+			} else {
+				answered++;
+			}
+		};
+		std::vector<std::thread> threads;
+		for (int i = 0; i < 8; i++) {
+			threads.emplace_back([&, i] {
+				const std::string lake = i % 2 ? "gone" : "kept";
+				for (int n = 0; !stop; n++) {
+					run(*cons[i],
+					    "SELECT count(*) FROM " + lake + ".main.t0 AT (VERSION => " + std::to_string(3 + n % 8) + ")",
+					    "5");
+				}
+			});
+		}
+		threads.emplace_back([&] {
+			while (!stop) {
+				run(*cons[8], "INSERT INTO kept.t2 VALUES (1, 'v', 0)", nullptr);
+			}
+		});
+		threads.emplace_back([&] {
+			while (!stop) {
+				cons[9]->Query(
+				    "SET memory_limit = '20KB'"); // fails when a query holds more; what it could free is gone
+				cons[9]->Query("SET memory_limit = '4GB'");
+				std::this_thread::sleep_for(std::chrono::milliseconds(200));
+			}
+		});
+		for (int i = 0; i < 10; i++) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(500));
+			con.Query("DETACH gone");
+			// the attach itself may meet the low limit
+			CHECK(WaitFor([&] { return Attach(con, "gone", dir); }));
+		}
+		stop = true;
+		for (auto &thread : threads) {
+			thread.join();
+		}
+		printf("lifetimes: %d answered, %d without memory or the lake, %d bad\n", answered.load(), excused.load(),
+		       bad.load());
+		CHECK(bad == 0);
+		CHECK(answered > 0);
 	}
 	printf("ok\n");
 	return 0;

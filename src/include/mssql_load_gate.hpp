@@ -1,5 +1,6 @@
 #pragma once
 
+#include "duckdb/common/atomic.hpp"
 #include "duckdb/common/common.hpp"
 #include "duckdb/common/optional_ptr.hpp"
 
@@ -69,11 +70,46 @@ private:
 	optional_ptr<LoadGate> gate;
 };
 
-//! The gates of one ATTACH. They live in the ready marker, which is never evicted: a cache dropped in the middle of a
-//! load does not start a second one beside it.
+//! Whether the pool refused memory. Asked of the error's type and not by catching OutOfMemoryException: DuckDB throws
+//! it from its own binary, whose class of that name is not this one's where the loader keeps the two apart (macOS).
+bool IsOutOfMemory(const std::exception &error);
+
+//! When to fill a cache again that DuckDB refused memory or dropped for it (specs/026 D6). Without a pause it would be
+//! read whole, dropped and read again on every use, just when memory is short: the next 16 uses do without it, twice
+//! as many each time it happens again up to 256, and 16 again once a cache has served 256.
+class CacheRetry {
+public:
+	//! Whether this use goes through the cache. `loaded` says the cache is there now; one that was and is not was
+	//! dropped.
+	bool MayUse(bool loaded);
+	void Loaded();
+	void Served();
+	void Refused();
+	//! How often the cache was refused or dropped
+	idx_t Drops();
+
+private:
+	static constexpr idx_t FIRST_PAUSE = 16;
+	static constexpr idx_t LONGEST_PAUSE = 256;
+	void Pause();
+
+	std::mutex lock;
+	bool present = false;
+	idx_t skip = 0;
+	idx_t next_pause = FIRST_PAUSE;
+	idx_t served = 0;
+	idx_t drops = 0;
+};
+
+//! What one ATTACH knows of its caches besides their content. It lives in the ready marker, which is never evicted: a
+//! cache dropped in the middle of a load does not start a second one beside it.
 struct CatalogLoadGates {
 	LoadGate mirror;
 	LoadGate stats;
+	CacheRetry mirror_retry;
+	CacheRetry stats_retry;
+	//! the catalog grew past the row budget: this attach loads at each snapshot instead (specs/020 phase A)
+	atomic<bool> mirror_over_budget {false};
 };
 
 } // namespace duckdb

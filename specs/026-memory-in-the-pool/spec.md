@@ -1,6 +1,6 @@
 # Spec 026: the extension's memory in DuckDB's pool
 
-- **Status**: in progress (PR 1: D1, D7, D9; PR 2: D10)
+- **Status**: implemented (PR 1: D1, D7, D9; PR 2: D10; PR 3: D3, D5, D6, D8; PR 4: D4)
 - **Date**: 2026-12-28
 - **Author**: vgsml, with Claude
 
@@ -57,6 +57,15 @@ What still grows after D7 is DuckLake's own schema cache (about 14 MB a cycle by
 `OBJECT_CACHE`): counted, and evicted when memory is needed. The process's memory on Linux before and after D1 is
 not measured yet.
 
+### Measured (PR 3)
+
+The same lake, the same machine:
+
+| | before | after |
+| --- | --- | --- |
+| the mirror, 12,901 rows | 4.4 MB | 1.4 MB: 111 bytes a row |
+| counted by DuckDB under `ALLOCATOR` | nothing | all of it but the entry's own object |
+
 ### Every connection loads for itself
 
 A cache's round trips run without its lock, and nothing says that one is under way. So when the mirror is empty,
@@ -106,9 +115,10 @@ GetBufferManager(context)`: that one is the connection's and ends with it. No al
 
 ### D3. The mirror in an arena
 
-- **Rows** are packed in an `ArenaAllocator` over D2: the kind and flags, a NULL mask, the ids, begin and end,
-  the uuid as its 16 bytes, and the strings as length and pointer into the same arena. A row's `end_snapshot`
-  is stored in place, the only change a row ever sees (020 B1).
+- **Rows** are packed one after another in blocks over D2: the kind and flags, NULL masks, the ids that are not
+  NULL, begin and end, the uuid as its 16 bytes, the strings' lengths and their bytes. A block is a quarter of what is
+  there already, between 8 KB and 4 MB; DuckDB's `ArenaAllocator` doubles its blocks, and half of the last
+  may be empty. A row's `end_snapshot` is stored in place, the only change a row ever sees (020 B1).
 - **The index** is an open-addressing table of row pointers in one allocation of D2. It hashes and compares
   the key columns in the rows themselves; the text keys go.
 - **`AssembleCatalog` reads row views** and makes `std::string`s only for what goes into DuckLake's structs.
@@ -150,7 +160,11 @@ statement for the catalog, the base's query for the stats. Any other exception g
 **No thrashing.** A mirror that is refused or evicted would otherwise be read whole, dropped and read again
 on every load. The ready marker, which outlives it, keeps the count: after a refusal or an eviction, the next
 16 catalog loads of that ATTACH use phase A's statement, doubling to 256 while it repeats, and starting over
-once a mirror has served 256 loads. The numbers are first guesses, to be measured in PR 3.
+once a mirror has served 256 loads. The numbers are guesses; that they hold back the rereads is tested.
+
+**As built.** The refusal is recognised by the error's type, not by `catch (OutOfMemoryException &)`: DuckDB throws it
+from its own binary, and on macOS the class of that name in this image is another one. And only the cache's own memory
+is covered: a query of DuckLake or of ours that DuckDB cannot run within the limit fails as it would without a cache.
 
 ### D7. Nothing stays after DETACH
 
@@ -241,10 +255,13 @@ of a call, through `malloc`, and is not counted. What DuckLake then keeps is cou
   `catalog_info` reports, within 10 percent. After DETACH and another ATTACH it is back.
 - **Given up.** `memory_limit` is lowered below what the caches hold: the entries go, the next statements
   succeed, and the drops show in `catalog_info`.
-- **Never fails a query.** The integration suite runs once more under a `memory_limit` that refuses the
-  mirror, with the verify switch on.
-- **Lifetimes.** ASan on Linux: DETACH and closing the instance while another connection reads the catalog,
-  and eviction in the middle of an update, with `make test-concurrent`'s writers.
+- **Never fails a query** (`make test-one-load`). A lake whose history is larger than `memory_limit`: sixteen
+  connections and eight older schema versions are answered, and the history is read twice, not each time. Planned as
+  the whole suite under such a limit with the verify switch on, which cannot be: DuckLake's own load, which the switch
+  runs, reads the whole history of tags and needs more memory than the mirror (measured with both caches off).
+- **Lifetimes** (`make test-one-load`). Eight readers of old versions and a writer, while `memory_limit` drops the
+  caches and a lake is detached and attached again: no wrong answer, and no error but DuckDB's own of memory or of the
+  lake that is gone.
 - **One load** (`make test-one-load`). Sixteen connections ask for the catalog of a freshly attached lake at once: the trace shows one
   `HISTORY` statement. The same after an eviction, and for the stats' full read. The loader is cancelled in the
   middle: another takes over and nobody else fails.

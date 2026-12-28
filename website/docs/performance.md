@@ -108,6 +108,27 @@ From v0.1.x:
   [concurrent writers](./writing.md#concurrent-writers)), but also 14 batches instead of 25 on a
   retry.
 
+### Memory
+
+The extension keeps two things per attached lake: a mirror of the catalog's rows, and the tables' statistics. Both are
+in DuckDB's buffer pool:
+
+- They count towards `memory_limit`, and `duckdb_memory()` shows them under `ALLOCATOR`.
+- DuckDB drops them when it needs the memory. The next statement that needs them reads SQL Server again. After a drop
+  the extension does without the cache for a while, so it does not read the whole catalog again on every statement.
+- After a `DETACH` they are freed at the next DuckLake `ATTACH` or first use of a lake, or earlier if DuckDB needs the memory.
+
+A catalog of 300 tables with 41 columns each takes about 1.4 MB for the mirror. To see it for your lake:
+
+```sql
+SELECT name, value FROM mssql_ducklake_catalog_info('lake') WHERE kind = 'cache';
+```
+
+`catalog_mirror_drops` and `global_stats_drops` count how often a cache was found dropped or was refused memory. If they
+keep growing, `memory_limit` is too small for the catalog, and statements pay for extra reads from SQL Server.
+
+DuckLake keeps its own cache of schemas, which `duckdb_memory()` shows under `OBJECT_CACHE`.
+
 ### Advice
 
 - **A dedicated database for the catalog.** The two database-wide settings the shaping applies are
