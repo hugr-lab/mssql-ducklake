@@ -10,7 +10,7 @@ Versions of this documentation follow the releases: the dropdown shows the docs 
 
 ## v0.2.0 — the DuckDB 2.0 line
 
-DuckDB **v2.0.0**, DuckLake `main` embedded at `dcf71031` (catalog format **1.1**), the mssql
+DuckDB **v2.0.0** or **v2.0.1**, a build for each, DuckLake `main` embedded at `dcf71031` (catalog format **1.1**), the mssql
 extension **v0.3.0** or newer. DuckDB v1.5.6 keeps v0.1.2, below. The community repository serves
 the build that matches the DuckDB you run.
 

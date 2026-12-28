@@ -52,7 +52,7 @@ Azure Blob, …); only the catalog is in SQL Server.
 **Experimental.** Released from the community extensions repository with
 `INSTALL mssql_ducklake FROM community` ([Getting started](./getting-started.md)):
 
-- v0.2.0 for DuckDB v2.0.0, with DuckLake catalog format 1.1;
+- v0.2.0 for DuckDB v2.0.1, with DuckLake catalog format 1.1;
 - v0.1.2 for DuckDB v1.5.6 ([Releases](./releases.md)).
 
 What is in place:

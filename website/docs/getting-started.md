@@ -7,7 +7,7 @@ sidebar_position: 2
 
 ### Prerequisites
 
-- DuckDB **v2.0.0**. On DuckDB v1.5.6, `INSTALL` gives v0.1.2 of this extension instead
+- DuckDB **v2.0.1**. On DuckDB v1.5.6, `INSTALL` gives v0.1.2 of this extension instead
   ([Versions](./versions.md)).
 - The **mssql extension v0.3.0 or newer**, which is the mssql build for DuckDB 2.0.
   `INSTALL mssql FROM community` installs the right one for your DuckDB, and
