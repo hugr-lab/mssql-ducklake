@@ -289,6 +289,11 @@ public:
 	shared_ptr<CatalogLoadGates> load_gates = make_shared_ptr<CatalogLoadGates>();
 };
 
+shared_ptr<CatalogLoadGates> CatalogGates(ObjectCache &cache, idx_t oid) {
+	auto entry = cache.Get<MSSQLCatalogReadyEntry>(CatalogReadyKey(oid));
+	return entry ? entry->load_gates : nullptr;
+}
+
 void MSSQLMetadataManager::ProbeServerCapabilities() {
 	// At format 1.0 this runs on our manager once per attach; at 1.1 the attach runs on a stock one
 	// and this never reaches us. EnsureReady is the same work for both, on first use.

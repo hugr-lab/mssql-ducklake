@@ -1,5 +1,6 @@
 #include "mssql_catalog_lengths.hpp"
 #include "mssql_catalog_registry.hpp"
+#include "mssql_load_gate.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/exception.hpp"
@@ -507,13 +508,16 @@ WHERE t.schema_id = SCHEMA_ID(N'%s') AND t.name LIKE N'ducklake[_]%%' AND t.name
 	auto oid = ducklake_catalog.GetAttached().oid;
 	auto mirror = CatalogMirrorUsage(cache, oid);
 	auto stats = GlobalStatsUsage(cache, oid);
+	auto gates = CatalogGates(cache, oid);
 	auto add = [&](const char *name, idx_t value) {
 		bind->rows.push_back({Value("cache"), Value(name), Value(to_string(value))});
 	};
 	add("attached_catalogs", RegisteredCatalogCount(instance));
 	add("catalog_mirror_bytes", mirror.bytes);
+	add("catalog_mirror_drops", gates ? gates->mirror_retry.Drops() : 0);
 	add("catalog_mirror_rows", mirror.entries);
 	add("global_stats_bytes", stats.bytes);
+	add("global_stats_drops", gates ? gates->stats_retry.Drops() : 0);
 	add("global_stats_tables", stats.entries);
 	return std::move(bind);
 }

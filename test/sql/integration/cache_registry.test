@@ -54,8 +54,10 @@ SELECT name, value::BIGINT > 0 FROM mssql_ducklake_catalog_info('a') WHERE kind 
 ----
 attached_catalogs	true
 catalog_mirror_bytes	true
+catalog_mirror_drops	false
 catalog_mirror_rows	true
 global_stats_bytes	true
+global_stats_drops	false
 global_stats_tables	true
 
 query I

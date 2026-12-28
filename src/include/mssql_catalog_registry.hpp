@@ -7,6 +7,7 @@ namespace duckdb {
 class AttachedDatabase;
 class DatabaseInstance;
 class ObjectCache;
+struct CatalogLoadGates;
 
 //! The object-cache keys of what one ATTACH keeps, by the attached database's oid: DuckDB hands an oid out once and
 //! never reuses it within an instance, so two lakes, or two attaches of one, never share an entry. It gives the
@@ -35,6 +36,8 @@ struct CacheUsage {
 	idx_t bytes = 0;
 };
 CacheUsage CatalogMirrorUsage(ObjectCache &cache, idx_t oid);
+//! The load gates of an attached catalog; nothing before its first use
+shared_ptr<CatalogLoadGates> CatalogGates(ObjectCache &cache, idx_t oid);
 CacheUsage GlobalStatsUsage(ObjectCache &cache, idx_t oid);
 
 //! The heap block a string owns; nothing when its text is inside the object.

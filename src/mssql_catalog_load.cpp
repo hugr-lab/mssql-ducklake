@@ -1,12 +1,13 @@
 #include "mssql_metadata_manager.hpp"
 #include "mssql_metadata_internal.hpp"
 #include "mssql_catalog_registry.hpp"
+#include "mssql_catalog_rows.hpp"
 
 #include <algorithm>
 #include <mutex>
-#include <unordered_map>
 
 #include "common/ducklake_util.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/storage/object_cache.hpp"
 #include "storage/ducklake_catalog.hpp"
 #include "storage/ducklake_transaction.hpp"
@@ -29,44 +30,6 @@ namespace duckdb {
 
 namespace {
 
-enum CatalogRowKind : int64_t {
-	SCHEMA_ROW = 1,
-	TABLE_ROW = 2,
-	COLUMN_ROW = 3,
-	TAG_ROW = 4,
-	COLUMN_TAG_ROW = 5,
-	INLINED_TABLE_ROW = 6,
-	VIEW_ROW = 7,
-	VIEW_COLUMN_TAG_ROW = 8,
-	MACRO_ROW = 9,
-	MACRO_IMPL_ROW = 10,
-	MACRO_PARAMETER_ROW = 11,
-	PARTITION_ROW = 12,
-	PARTITION_COLUMN_ROW = 13,
-	SORT_ROW = 14,
-	SORT_EXPRESSION_ROW = 15,
-	META_ROW = 16
-};
-
-//! the kinds that carry begin_snapshot/end_snapshot; the rest belong to a versioned parent
-bool IsVersioned(int64_t kind) {
-	switch (kind) {
-	case SCHEMA_ROW:
-	case TABLE_ROW:
-	case COLUMN_ROW:
-	case TAG_ROW:
-	case COLUMN_TAG_ROW:
-	case VIEW_ROW:
-	case VIEW_COLUMN_TAG_ROW:
-	case MACRO_ROW:
-	case PARTITION_ROW:
-	case SORT_ROW:
-		return true;
-	default:
-		return false;
-	}
-}
-
 // the shape of every row: the kind, five ids, begin/end snapshot, one uuid, six strings, two flags
 const char *const CATALOG_COLUMNS =
     "'k': 'BIGINT', 'i1': 'BIGINT', 'i2': 'BIGINT', 'i3': 'BIGINT', 'i4': 'BIGINT', 'i5': 'BIGINT', 'bs': 'BIGINT', "
@@ -74,93 +37,6 @@ const char *const CATALOG_COLUMNS =
     "'s6': 'VARCHAR', 'f1': 'BOOLEAN', 'f2': 'BOOLEAN'";
 const vector<string> SLOTS = {"i1", "i2", "i3", "i4", "i5", "bs", "es", "u",
                               "s1", "s2", "s3", "s4", "s5", "s6", "f1", "f2"};
-
-//! One row of the catalog, copied out of its chunk.
-struct CatalogRow {
-	int64_t kind = 0;
-	int64_t ids[5] = {0, 0, 0, 0, 0};
-	bool id_null[5] = {true, true, true, true, true};
-	int64_t begin = 0;
-	bool begin_null = true;
-	int64_t end = 0;
-	bool end_null = true;
-	string uuid;
-	string strings[6];
-	bool string_null[6] = {true, true, true, true, true, true};
-	bool flags[2] = {false, false};
-
-	uint64_t Id(idx_t i) const {
-		return static_cast<uint64_t>(ids[i]);
-	}
-	bool VisibleAt(idx_t snapshot) const {
-		if (!IsVersioned(kind)) {
-			return true;
-		}
-		auto s = static_cast<int64_t>(snapshot);
-		return !begin_null && begin <= s && (end_null || s < end);
-	}
-	//! what makes this row this row: its key columns and, for a version, the snapshot it began at
-	string Key() const {
-		string key = to_string(kind);
-		idx_t key_ids = 0;
-		switch (kind) {
-		case COLUMN_ROW:
-		case COLUMN_TAG_ROW:
-		case INLINED_TABLE_ROW:
-		case MACRO_IMPL_ROW:
-		case PARTITION_COLUMN_ROW:
-		case SORT_EXPRESSION_ROW:
-			key_ids = 2;
-			break;
-		case MACRO_PARAMETER_ROW:
-			key_ids = 3;
-			break;
-		default:
-			key_ids = 1;
-		}
-		for (idx_t i = 0; i < key_ids; i++) {
-			key += "|" + to_string(ids[i]);
-		}
-		if (IsVersioned(kind)) {
-			key += "|" + to_string(begin);
-		}
-		if (kind == TAG_ROW || kind == COLUMN_TAG_ROW) {
-			key += "|" + strings[0];
-		} else if (kind == VIEW_COLUMN_TAG_ROW) {
-			key += "|" + strings[0] + "|" + strings[1];
-		}
-		return key;
-	}
-};
-
-CatalogRow ReadRow(DataChunk &chunk, idx_t row) {
-	CatalogRow out;
-	auto number = [&](idx_t column, int64_t &value, bool &is_null) {
-		is_null = FlatVector::IsNull(chunk.data[column], row);
-		value = is_null ? 0 : FlatVector::GetData<int64_t>(chunk.data[column])[row];
-	};
-	bool kind_null;
-	number(0, out.kind, kind_null);
-	for (idx_t i = 0; i < 5; i++) {
-		number(1 + i, out.ids[i], out.id_null[i]);
-	}
-	number(6, out.begin, out.begin_null);
-	number(7, out.end, out.end_null);
-	if (!FlatVector::IsNull(chunk.data[8], row)) {
-		out.uuid = chunk.GetValue(8, row).ToString();
-	}
-	for (idx_t i = 0; i < 6; i++) {
-		out.string_null[i] = FlatVector::IsNull(chunk.data[9 + i], row);
-		if (!out.string_null[i]) {
-			out.strings[i] = FlatVector::GetData<string_t>(chunk.data[9 + i])[row].GetString();
-		}
-	}
-	for (idx_t i = 0; i < 2; i++) {
-		out.flags[i] =
-		    !FlatVector::IsNull(chunk.data[15 + i], row) && FlatVector::GetData<bool>(chunk.data[15 + i])[row];
-	}
-	return out;
-}
 
 //! What the statement reads: the catalog at one snapshot (phase A), every row of its history that
 //! a live snapshot can still see (the mirror's first load), what changed after a snapshot, or only
@@ -358,19 +234,19 @@ bool AddChildColumn(vector<DuckLakeColumnInfo> &columns, FieldIndex parent_id, D
 }
 
 Value StringValue(const CatalogRow &row, idx_t i) {
-	return row.string_null[i] ? Value() : Value(row.strings[i]);
+	return row.StringNull(i) ? Value() : Value(row.String(i));
 }
 
 //! The catalog at `snapshot` from catalog rows, the way BuildCatalogForSnapshot builds it from its
 //! seven queries: the same fields, the same order where the base orders, the same refusals.
-DuckLakeCatalogInfo AssembleCatalog(const vector<reference<const CatalogRow>> &all_rows, idx_t snapshot,
-                                    const string &base_data_path, const string &separator, bool v1_1) {
+DuckLakeCatalogInfo AssembleCatalog(const CatalogRowStore &store, idx_t snapshot, const string &base_data_path,
+                                    const string &separator, bool v1_1) {
 	map<int64_t, vector<reference<const CatalogRow>>> rows;
-	for (auto &row : all_rows) {
-		if (row.get().VisibleAt(snapshot)) {
-			rows[row.get().kind].push_back(row);
+	store.ForEach([&](const CatalogRow &row) {
+		if (row.VisibleAt(snapshot)) {
+			rows[row.Kind()].push_back(row);
 		}
-	}
+	});
 	auto sorted = [&](int64_t kind, std::function<bool(const CatalogRow &, const CatalogRow &)> less) {
 		auto &list = rows[kind];
 		std::stable_sort(list.begin(), list.end(),
@@ -378,7 +254,7 @@ DuckLakeCatalogInfo AssembleCatalog(const vector<reference<const CatalogRow>> &a
 		return list;
 	};
 	auto by_id = [](const CatalogRow &a, const CatalogRow &b) {
-		return a.ids[0] < b.ids[0];
+		return a.Number(0) < b.Number(0);
 	};
 
 	DuckLakeCatalogInfo catalog;
@@ -386,15 +262,15 @@ DuckLakeCatalogInfo AssembleCatalog(const vector<reference<const CatalogRow>> &a
 	for (const CatalogRow &row : sorted(SCHEMA_ROW, by_id)) {
 		DuckLakeSchemaInfo schema;
 		schema.id = SchemaIndex(row.Id(0));
-		schema.uuid = row.uuid;
-		schema.name = row.strings[0];
-		if (row.string_null[1]) {
+		schema.uuid = row.Uuid();
+		schema.name = row.String(0);
+		if (row.StringNull(1)) {
 			schema.path = base_data_path;
 		} else {
-			DuckLakePath path {row.strings[1], row.flags[0]};
+			DuckLakePath path {row.String(1), row.Flag(0)};
 			schema.path = DuckLakeMetadataManager::FromRelativePath(path, base_data_path, separator);
 		}
-		if (v1_1 && !row.id_null[1]) {
+		if (v1_1 && !row.IdNull(1)) {
 			schema.parent_id = SchemaIndex(row.Id(1));
 		}
 		schema_map[schema.id.index] = catalog.schemas.size();
@@ -405,20 +281,20 @@ DuckLakeCatalogInfo AssembleCatalog(const vector<reference<const CatalogRow>> &a
 	map<idx_t, vector<DuckLakeTag>> object_tags;
 	for (const CatalogRow &row : rows[TAG_ROW]) {
 		// the base's LoadTags: a tag without a value is skipped
-		if (!row.string_null[1]) {
-			object_tags[row.Id(0)].push_back({row.strings[0], row.strings[1]});
+		if (!row.StringNull(1)) {
+			object_tags[row.Id(0)].push_back({row.String(0), row.String(1)});
 		}
 	}
 	map<pair<idx_t, idx_t>, vector<DuckLakeTag>> column_tags;
 	for (const CatalogRow &row : rows[COLUMN_TAG_ROW]) {
-		if (!row.string_null[1]) {
-			column_tags[{row.Id(0), row.Id(1)}].push_back({row.strings[0], row.strings[1]});
+		if (!row.StringNull(1)) {
+			column_tags[{row.Id(0), row.Id(1)}].push_back({row.String(0), row.String(1)});
 		}
 	}
 	map<idx_t, vector<DuckLakeInlinedTableInfo>> inlined_tables;
-	for (const CatalogRow &row :
-	     sorted(INLINED_TABLE_ROW, [](const CatalogRow &a, const CatalogRow &b) { return a.ids[1] < b.ids[1]; })) {
-		inlined_tables[row.Id(0)].push_back({row.strings[0], row.Id(1)});
+	for (const CatalogRow &row : sorted(
+	         INLINED_TABLE_ROW, [](const CatalogRow &a, const CatalogRow &b) { return a.Number(1) < b.Number(1); })) {
+		inlined_tables[row.Id(0)].push_back({row.String(0), row.Id(1)});
 	}
 
 	// tables, with their columns in the base's order: parent_column NULLS FIRST, then column_order
@@ -440,8 +316,8 @@ DuckLakeCatalogInfo AssembleCatalog(const vector<reference<const CatalogRow>> &a
 		DuckLakeTableInfo table;
 		table.id = TableIndex(row.Id(0));
 		table.schema_id = SchemaIndex(row.Id(1));
-		table.uuid = row.uuid;
-		table.name = row.strings[0];
+		table.uuid = row.Uuid();
+		table.name = row.String(0);
 		auto schema_entry = schema_map.find(table.schema_id.index);
 		if (schema_entry == schema_map.end()) {
 			throw InvalidInputException(
@@ -449,10 +325,10 @@ DuckLakeCatalogInfo AssembleCatalog(const vector<reference<const CatalogRow>> &a
 			    table.id.index, table.schema_id.index);
 		}
 		auto &schema = catalog.schemas[schema_entry->second];
-		if (row.string_null[1]) {
+		if (row.StringNull(1)) {
 			table.path = schema.path;
 		} else {
-			DuckLakePath path {row.strings[1], row.flags[0]};
+			DuckLakePath path {row.String(1), row.Flag(0)};
 			table.path = DuckLakeMetadataManager::FromRelativePath(path, schema.path, separator);
 		}
 		auto columns = table_columns.find(table.id.index);
@@ -463,30 +339,30 @@ DuckLakeCatalogInfo AssembleCatalog(const vector<reference<const CatalogRow>> &a
 		auto &list = columns->second;
 		std::stable_sort(list.begin(), list.end(), [](reference<const CatalogRow> a, reference<const CatalogRow> b) {
 			const CatalogRow &x = a, &y = b;
-			if (x.id_null[3] != y.id_null[3]) {
-				return x.id_null[3];
+			if (x.IdNull(3) != y.IdNull(3)) {
+				return x.IdNull(3);
 			}
-			if (x.ids[3] != y.ids[3]) {
-				return x.ids[3] < y.ids[3];
+			if (x.Number(3) != y.Number(3)) {
+				return x.Number(3) < y.Number(3);
 			}
-			return x.ids[2] < y.ids[2];
+			return x.Number(2) < y.Number(2);
 		});
 		for (const CatalogRow &col : list) {
 			DuckLakeColumnInfo column;
 			column.id = FieldIndex(col.Id(1));
-			column.name = col.strings[0];
-			column.type = col.strings[1];
-			if (!col.string_null[2]) {
-				column.initial_default = Value(col.strings[2]);
+			column.name = col.String(0);
+			column.type = col.String(1);
+			if (!col.StringNull(2)) {
+				column.initial_default = Value(col.String(2));
 			}
-			if (!col.string_null[3]) {
-				column.default_value = col.strings[3] == "NULL" ? Value() : Value(col.strings[3]);
+			if (!col.StringNull(3)) {
+				column.default_value = col.String(3) == "NULL" ? Value() : Value(col.String(3));
 			}
-			if (!col.string_null[4]) {
-				column.default_value_type = col.strings[4];
+			if (!col.StringNull(4)) {
+				column.default_value_type = col.String(4);
 			}
-			column.nulls_allowed = col.flags[0];
-			if (col.id_null[3]) {
+			column.nulls_allowed = col.Flag(0);
+			if (col.IdNull(3)) {
 				table.columns.push_back(std::move(column));
 			} else if (!AddChildColumn(table.columns, FieldIndex(col.Id(3)), column)) {
 				throw InvalidInputException("Failed to load DuckLake - Could not find parent column for column %s",
@@ -508,8 +384,8 @@ DuckLakeCatalogInfo AssembleCatalog(const vector<reference<const CatalogRow>> &a
 	map<idx_t, vector<DuckLakeViewColumnTag>> view_column_tags;
 	for (const CatalogRow &row : rows[VIEW_COLUMN_TAG_ROW]) {
 		DuckLakeViewColumnTag tag;
-		tag.column_name = row.strings[0];
-		tag.key = row.strings[1];
+		tag.column_name = row.String(0);
+		tag.key = row.String(1);
 		tag.value = StringValue(row, 2);
 		view_column_tags[row.Id(0)].push_back(std::move(tag));
 	}
@@ -517,12 +393,12 @@ DuckLakeCatalogInfo AssembleCatalog(const vector<reference<const CatalogRow>> &a
 		DuckLakeViewInfo view;
 		view.id = TableIndex(row.Id(0));
 		view.schema_id = SchemaIndex(row.Id(1));
-		view.uuid = row.uuid;
-		view.name = row.strings[0];
-		view.dialect = row.strings[1];
-		view.sql = row.strings[2];
-		if (!row.string_null[3]) {
-			view.column_aliases = DuckLakeUtil::ParseQuotedList(row.strings[3]);
+		view.uuid = row.Uuid();
+		view.name = row.String(0);
+		view.dialect = row.String(1);
+		view.sql = row.String(2);
+		if (!row.StringNull(3)) {
+			view.column_aliases = DuckLakeUtil::ParseQuotedList(row.String(3));
 		}
 		auto tags = object_tags.find(view.id.index);
 		if (tags != object_tags.end()) {
@@ -537,22 +413,22 @@ DuckLakeCatalogInfo AssembleCatalog(const vector<reference<const CatalogRow>> &a
 
 	// macros: their implementations by impl_id, each implementation's parameters by column_id
 	map<pair<idx_t, idx_t>, vector<DuckLakeMacroParameters>> parameters;
-	for (const CatalogRow &row :
-	     sorted(MACRO_PARAMETER_ROW, [](const CatalogRow &a, const CatalogRow &b) { return a.ids[2] < b.ids[2]; })) {
+	for (const CatalogRow &row : sorted(
+	         MACRO_PARAMETER_ROW, [](const CatalogRow &a, const CatalogRow &b) { return a.Number(2) < b.Number(2); })) {
 		DuckLakeMacroParameters parameter;
-		parameter.parameter_name = row.strings[0];
-		parameter.parameter_type = row.strings[1];
+		parameter.parameter_name = row.String(0);
+		parameter.parameter_type = row.String(1);
 		parameter.default_value = StringValue(row, 2);
-		parameter.default_value_type = row.string_null[3] ? string() : row.strings[3];
+		parameter.default_value_type = row.StringNull(3) ? string() : row.String(3);
 		parameters[{row.Id(0), row.Id(1)}].push_back(std::move(parameter));
 	}
 	map<idx_t, vector<DuckLakeMacroImplementation>> implementations;
 	for (const CatalogRow &row :
-	     sorted(MACRO_IMPL_ROW, [](const CatalogRow &a, const CatalogRow &b) { return a.ids[1] < b.ids[1]; })) {
+	     sorted(MACRO_IMPL_ROW, [](const CatalogRow &a, const CatalogRow &b) { return a.Number(1) < b.Number(1); })) {
 		DuckLakeMacroImplementation impl;
-		impl.dialect = row.strings[0];
-		impl.sql = row.strings[1];
-		impl.type = row.strings[2];
+		impl.dialect = row.String(0);
+		impl.sql = row.String(1);
+		impl.type = row.String(2);
 		auto entry = parameters.find({row.Id(0), row.Id(1)});
 		if (entry != parameters.end()) {
 			impl.parameters = entry->second;
@@ -563,7 +439,7 @@ DuckLakeCatalogInfo AssembleCatalog(const vector<reference<const CatalogRow>> &a
 		DuckLakeMacroInfo macro;
 		macro.macro_id = MacroIndex(row.Id(0));
 		macro.schema_id = SchemaIndex(row.Id(1));
-		macro.macro_name = row.strings[0];
+		macro.macro_name = row.String(0);
 		auto entry = implementations.find(row.Id(0));
 		if (entry != implementations.end()) {
 			macro.implementations = entry->second;
@@ -581,13 +457,13 @@ DuckLakeCatalogInfo AssembleCatalog(const vector<reference<const CatalogRow>> &a
 		for (auto &entry : out) {
 			std::stable_sort(entry.second.begin(), entry.second.end(),
 			                 [](reference<const CatalogRow> a, reference<const CatalogRow> b) {
-				                 return a.get().ids[1] < b.get().ids[1];
+				                 return a.get().Number(1) < b.get().Number(1);
 			                 });
 		}
 		return out;
 	};
 	auto by_table_then_id = [](const CatalogRow &a, const CatalogRow &b) {
-		return a.ids[1] != b.ids[1] ? a.ids[1] < b.ids[1] : a.ids[0] < b.ids[0];
+		return a.Number(1) != b.Number(1) ? a.Number(1) < b.Number(1) : a.Number(0) < b.Number(0);
 	};
 	auto partition_columns = keyed_children(PARTITION_COLUMN_ROW);
 	for (const CatalogRow &row : sorted(PARTITION_ROW, by_table_then_id)) {
@@ -606,7 +482,7 @@ DuckLakeCatalogInfo AssembleCatalog(const vector<reference<const CatalogRow>> &a
 			DuckLakePartitionFieldInfo field;
 			field.partition_key_index = col.Id(1);
 			field.field_id = FieldIndex(col.Id(2));
-			field.transform = col.strings[0];
+			field.transform = col.String(0);
 			catalog.partitions.back().fields.push_back(std::move(field));
 		}
 	}
@@ -626,12 +502,12 @@ DuckLakeCatalogInfo AssembleCatalog(const vector<reference<const CatalogRow>> &a
 		for (const CatalogRow &expr : fields->second) {
 			DuckLakeSortFieldInfo field;
 			field.sort_key_index = expr.Id(1);
-			field.expression = expr.strings[0];
-			field.dialect = expr.strings[1];
+			field.expression = expr.String(0);
+			field.dialect = expr.String(1);
 			field.sort_direction =
-			    StringUtil::CIEquals(expr.strings[2], "DESC") ? OrderType::DESCENDING : OrderType::ASCENDING;
-			field.null_order = StringUtil::CIEquals(expr.strings[3], "NULLS_FIRST") ? OrderByNullType::NULLS_FIRST
-			                                                                        : OrderByNullType::NULLS_LAST;
+			    StringUtil::CIEquals(expr.String(2), "DESC") ? OrderType::DESCENDING : OrderType::ASCENDING;
+			field.null_order = StringUtil::CIEquals(expr.String(3), "NULLS_FIRST") ? OrderByNullType::NULLS_FIRST
+			                                                                       : OrderByNullType::NULLS_LAST;
 			catalog.sorts.back().fields.push_back(std::move(field));
 		}
 	}
@@ -639,20 +515,23 @@ DuckLakeCatalogInfo AssembleCatalog(const vector<reference<const CatalogRow>> &a
 }
 
 //! The mirror of one attached catalog (phase B), in the DuckDB instance's object cache under the
-//! attached database's oid - one per ATTACH, never shared between lakes or two attaches of one.
+//! attached database's oid - one per ATTACH, never shared between lakes or two attaches of one. Its rows and their
+//! index are in the buffer pool's memory (specs/026): DuckDB counts them, may drop the mirror for the memory and may
+//! refuse it more. Dropped, refused and not loaded yet are the same state: read the server.
 struct MSSQLCatalogMirror : public ObjectCacheEntry {
+	//! Taken before the object cache's own lock, never after it: an allocation under this one may evict.
 	std::mutex lock;
 	bool loaded = false;
-	//! the catalog grew past the row budget: this attach loads at each snapshot instead (phase A)
-	bool over_budget = false;
 	//! the oldest snapshot the rows can answer for, and the one they are caught up to
 	idx_t base = 0;
 	idx_t as_of = 0;
 	//! the fingerprint of ducklake_inlined_data_tables the rows were read with
 	int64_t inlined_count = -1;
 	int64_t inlined_checksum = 0;
-	vector<unique_ptr<CatalogRow>> rows;
-	std::unordered_map<string, idx_t> index;
+	//! no store before the first load: this constructor runs under the object cache's lock, where an allocation that
+	//! evicts would wait for itself
+	unique_ptr<CatalogRowStore> rows;
+	CatalogRowIndex index;
 
 	static string ObjectType() {
 		return "mssql_ducklake_catalog_mirror";
@@ -660,99 +539,118 @@ struct MSSQLCatalogMirror : public ObjectCacheEntry {
 	string GetObjectType() override {
 		return ObjectType();
 	}
+	//! evictable, at the weight of this object: the rows are counted by the allocator that gave them
 	optional_idx GetEstimatedCacheMemory() const override {
-		return optional_idx(); // never evicted: losing it costs a full load, keeping it a few MB
+		return optional_idx(sizeof(*this));
+	}
+
+	//! Gives the memory back; the next load reads the history again.
+	void Clear() {
+		loaded = false;
+		base = 0;
+		as_of = 0;
+		inlined_count = -1;
+		inlined_checksum = 0;
+		index = CatalogRowIndex();
+		rows.reset();
 	}
 
 	//! Merge rows read from the server: a new row is added; a known one can only have ended since,
 	//! so its end_snapshot is taken if it was open. Reading a row twice, or two readers' rows in
-	//! either order, ends in the same state.
-	void Merge(vector<CatalogRow> &read, bool inlined_changed) {
-		if (inlined_changed) {
-			for (auto &row : rows) {
-				if (row && row->kind == INLINED_TABLE_ROW) {
-					index.erase(row->Key());
-					row.reset();
+	//! either order, ends in the same state. Throws when the memory is refused: Clear it then.
+	void Merge(unique_ptr<CatalogRowStore> read, bool inlined_changed) {
+		if (!rows) {
+			// the first load: its rows are the mirror's
+			rows = std::move(read);
+			index.Reserve(rows->GetAllocator(), rows->LiveRows());
+			rows->ForEach([&](CatalogRow &row) {
+				if (auto known = index.Find(row)) {
+					known->TakeEnd(row);
+					rows->Kill(row);
+				} else {
+					index.Insert(rows->GetAllocator(), row);
 				}
-			}
+			});
+			return;
 		}
-		for (auto &row : read) {
-			auto key = row.Key();
-			auto entry = index.find(key);
-			if (entry == index.end()) {
-				index[key] = rows.size();
-				rows.push_back(make_uniq<CatalogRow>(std::move(row)));
-			} else if (!row.end_null && rows[entry->second]->end_null) {
-				rows[entry->second]->end = row.end;
-				rows[entry->second]->end_null = false;
-			}
+		if (inlined_changed) {
+			rows->ForEach([&](CatalogRow &row) {
+				if (row.Kind() == INLINED_TABLE_ROW) {
+					rows->Kill(row);
+				}
+			});
 		}
+		read->ForEach([&](const CatalogRow &row) {
+			if (auto known = index.Find(row)) {
+				known->TakeEnd(row);
+			} else {
+				index.Insert(rows->GetAllocator(), rows->Append(row));
+			}
+		});
 	}
 
 	//! Drop the versions no snapshot left can see - expire_snapshots removed their snapshots.
 	void Prune(idx_t oldest) {
-		bool dropped = false;
-		for (auto &row : rows) {
-			if (row && IsVersioned(row->kind) && !row->end_null && row->end <= static_cast<int64_t>(oldest)) {
-				row.reset();
-				dropped = true;
+		rows->ForEach([&](CatalogRow &row) {
+			if (row.EndedBy(oldest)) {
+				rows->Kill(row);
 			}
+		});
+	}
+
+	//! The rows that are gone keep their bytes until they are more than the live ones; then those move to a new store.
+	void Compact() {
+		if (rows->DeadBytes() <= rows->LiveBytes()) {
+			return;
 		}
-		if (dropped || rows.size() > 2 * index.size()) {
-			vector<unique_ptr<CatalogRow>> kept;
-			index.clear();
-			for (auto &row : rows) {
-				if (row) {
-					index[row->Key()] = kept.size();
-					kept.push_back(std::move(row));
-				}
-			}
-			rows = std::move(kept);
-		}
+		auto &allocator = rows->GetAllocator();
+		auto kept = make_uniq<CatalogRowStore>(allocator);
+		CatalogRowIndex kept_index;
+		kept_index.Reserve(allocator, rows->LiveRows());
+		rows->ForEach([&](const CatalogRow &row) { kept_index.Insert(allocator, kept->Append(row)); });
+		index = std::move(kept_index);
+		rows = std::move(kept);
 	}
 
 	CacheUsage Usage() const {
 		CacheUsage usage;
-		usage.bytes = sizeof(*this) + rows.capacity() * sizeof(rows[0]) + index.bucket_count() * sizeof(void *);
-		for (auto &row : rows) {
-			if (!row) {
-				continue;
-			}
-			usage.entries++;
-			usage.bytes += sizeof(CatalogRow) + StringHeapBytes(row->uuid);
-			for (auto &text : row->strings) {
-				usage.bytes += StringHeapBytes(text);
-			}
-		}
-		for (auto &entry : index) {
-			// the node: its key and value, the next pointer and the hash
-			usage.bytes += sizeof(entry) + 2 * sizeof(void *) + StringHeapBytes(entry.first);
+		usage.bytes = sizeof(*this) + index.AllocatedBytes();
+		if (rows) {
+			usage.entries = rows->LiveRows();
+			usage.bytes += rows->AllocatedBytes();
 		}
 		return usage;
 	}
-
-	vector<reference<const CatalogRow>> Rows() const {
-		vector<reference<const CatalogRow>> out;
-		out.reserve(rows.size());
-		for (auto &row : rows) {
-			if (row) {
-				out.push_back(*row);
-			}
-		}
-		return out;
-	}
 };
 
-vector<CatalogRow> ReadCatalogRows(QueryResult &result) {
-	vector<CatalogRow> rows;
+//! The row the mirror's reads begin with: what the snapshots and the inlined tables were at that moment.
+struct CatalogReadMeta {
+	bool present = false;
+	idx_t latest = 0;
+	idx_t oldest = 0;
+	int64_t inlined_count = 0;
+	int64_t inlined_checksum = 0;
+};
+
+unique_ptr<CatalogRowStore> ReadCatalogRows(QueryResult &result, Allocator &allocator, CatalogReadMeta &meta) {
+	auto rows = make_uniq<CatalogRowStore>(allocator);
 	while (true) {
 		auto chunk = result.Fetch();
 		if (!chunk || chunk->size() == 0) {
 			break;
 		}
 		chunk->Flatten();
-		for (idx_t row = 0; row < chunk->size(); row++) {
-			rows.push_back(ReadRow(*chunk, row));
+		for (idx_t i = 0; i < chunk->size(); i++) {
+			auto &row = rows->Append(*chunk, i);
+			if (row.Kind() == META_ROW) {
+				// an empty snapshot table has no latest one
+				meta.present = !row.IdNull(0);
+				meta.latest = row.Id(0);
+				meta.oldest = row.Id(1);
+				meta.inlined_count = row.Number(2);
+				meta.inlined_checksum = row.Number(3);
+				rows->Kill(row);
+			}
 		}
 	}
 	return rows;
@@ -792,24 +690,26 @@ DuckLakeCatalogInfo MSSQLMetadataManager::LoadCatalog(DuckLakeSnapshot snapshot)
 	const auto &separator = ducklake_catalog.Separator();
 	const auto schema = SchemaIdentifier();
 
-	auto read = [&](CatalogRead what, const string &params, const string &declarations) {
+	auto query = [&](CatalogRead what, const string &params, const string &declarations) {
 		// the comment names the read in the trace; it does not reach the server
-		auto query = StringUtil::Format(
+		auto text = StringUtil::Format(
 		    "SELECT * %sFROM mssql_scan_params_unsafe({METADATA_CATALOG_NAME_LITERAL}, %s, {%s}, %s, columns := {%s})",
 		    what == CatalogRead::HISTORY ? "/* catalog history */ " : "",
 		    SQLString(CatalogStatement(schema, v1_1, what)), params, SQLString(declarations), CATALOG_COLUMNS);
-		auto result = Query(snapshot, query);
+		auto result = Query(snapshot, text);
 		if (result->HasError()) {
 			result->GetErrorObject().Throw("Failed to load the DuckLake catalog from SQL Server: ");
 		}
-		return ReadCatalogRows(*result);
+		return result;
 	};
 	LoadTurn turn;
 	auto at_snapshot = [&]() {
 		turn.End(); // this read is the caller's alone, nobody waits for it
-		auto rows = read(CatalogRead::AT_SNAPSHOT, "'s': {SNAPSHOT_ID}", "@s BIGINT");
-		vector<reference<const CatalogRow>> refs(rows.begin(), rows.end());
-		return AssembleCatalog(refs, snapshot.snapshot_id, base_data_path, separator, v1_1);
+		auto result = query(CatalogRead::AT_SNAPSHOT, "'s': {SNAPSHOT_ID}", "@s BIGINT");
+		CatalogReadMeta none;
+		// gone with this call, so not the pool's to refuse
+		auto rows = ReadCatalogRows(*result, Allocator::DefaultAllocator(), none);
+		return AssembleCatalog(*rows, snapshot.snapshot_id, base_data_path, separator, v1_1);
 	};
 
 	// A transaction that has written reads its own uncommitted rows on its connection: those are not
@@ -817,6 +717,10 @@ DuckLakeCatalogInfo MSSQLMetadataManager::LoadCatalog(DuckLakeSnapshot snapshot)
 	EnsureReady();
 	auto client_context = transaction.context.lock();
 	if (CatalogMirrorDisabled() || wrote_in_transaction || !client_context || !load_gates) {
+		return at_snapshot();
+	}
+	auto &gates = *load_gates;
+	if (gates.mirror_over_budget) {
 		return at_snapshot();
 	}
 	auto &cache = ObjectCache::GetObjectCache(*client_context);
@@ -831,7 +735,8 @@ DuckLakeCatalogInfo MSSQLMetadataManager::LoadCatalog(DuckLakeSnapshot snapshot)
 	auto look = [&]() {
 		std::lock_guard<std::mutex> guard(mirror->lock);
 		// a snapshot before the oldest one kept is not the mirror's to answer, caught up or not
-		answerable = !mirror->over_budget && !(mirror->loaded && snapshot.snapshot_id < mirror->base);
+		answerable =
+		    !(mirror->loaded && snapshot.snapshot_id < mirror->base) && gates.mirror_retry.MayUse(mirror->loaded);
 		// held: the rows of every snapshot up to as_of. A flush or a compaction asks for older schema
 		// versions, one per table - only whether the inlined tables moved is read for those
 		held = mirror->loaded && snapshot.snapshot_id >= mirror->base && snapshot.snapshot_id <= mirror->as_of;
@@ -845,9 +750,9 @@ DuckLakeCatalogInfo MSSQLMetadataManager::LoadCatalog(DuckLakeSnapshot snapshot)
 	// begun before this call may miss one the caller has just registered.
 	const auto deadline = LoadGate::Deadline();
 	for (look(); answerable && !held && !turn && !holds_server_locks; look()) {
-		switch (load_gates->mirror.Enter(*client_context, deadline)) {
+		switch (gates.mirror.Enter(*client_context, deadline)) {
 		case LoadGate::Entry::TURN:
-			turn.Take(load_gates->mirror); // and look once more: a load may have ended just before
+			turn.Take(gates.mirror); // and look once more: a load may have ended just before
 			break;
 		case LoadGate::Entry::LOADED:
 			break;
@@ -863,63 +768,84 @@ DuckLakeCatalogInfo MSSQLMetadataManager::LoadCatalog(DuckLakeSnapshot snapshot)
 	}
 
 	// the round trip runs without the lock: a reader waiting on the server never holds up the rest
-	vector<CatalogRow> rows;
-	if (full) {
-		rows = read(CatalogRead::HISTORY, "", "");
-	} else {
-		rows = read(held ? CatalogRead::INLINED : CatalogRead::CHANGES,
-		            StringUtil::Format("'a': %llu, 'known_n': %lld, 'known_c': %lld", as_of,
-		                               static_cast<long long>(known_count), static_cast<long long>(known_checksum)),
-		            "@a BIGINT, @known_n BIGINT, @known_c BIGINT");
-	}
-	auto meta = std::find_if(rows.begin(), rows.end(), [](const CatalogRow &row) { return row.kind == META_ROW; });
-	if (meta == rows.end() || meta->id_null[0]) {
-		// an empty snapshot table: nothing to mirror yet
-		return at_snapshot();
-	}
-	const auto latest = static_cast<idx_t>(meta->ids[0]);
-	const auto oldest = static_cast<idx_t>(meta->ids[1]);
-	const auto count = meta->ids[2];
-	const auto checksum = meta->ids[3];
-	rows.erase(meta);
+	auto result =
+	    full ? query(CatalogRead::HISTORY, "", "")
+	         : query(held ? CatalogRead::INLINED : CatalogRead::CHANGES,
+	                 StringUtil::Format("'a': %llu, 'known_n': %lld, 'known_c': %lld", as_of,
+	                                    static_cast<long long>(known_count), static_cast<long long>(known_checksum)),
+	                 "@a BIGINT, @known_n BIGINT, @known_c BIGINT");
 
-	std::unique_lock<std::mutex> guard(mirror->lock);
-	if (mirror->over_budget) {
-		guard.unlock();
-		return at_snapshot();
+	// From here to the merged state the memory is the pool's, which may refuse it. A cache never fails a query
+	// (specs/026 D6): the mirror is given up and the call answers from the server.
+	// Nothing else is read in here: an error of a query is the query's.
+	bool refused = false;
+	bool over_budget = false;
+	bool answered = false;
+	DuckLakeCatalogInfo catalog;
+	auto merge = [&]() {
+		CatalogReadMeta meta;
+		auto rows = ReadCatalogRows(*result, BufferAllocator::Get(ducklake_catalog.GetDatabase()), meta);
+		result.reset();
+		if (!meta.present) {
+			return; // an empty snapshot table: nothing to mirror yet
+		}
+		std::lock_guard<std::mutex> guard(mirror->lock);
+		if (!full && !mirror->loaded) {
+			return; // cleared since: these rows are only what changed after a state that is gone
+		}
+		const bool inlined_changed =
+		    meta.inlined_count != mirror->inlined_count || meta.inlined_checksum != mirror->inlined_checksum;
+		// a full read brings every inlined table, a read of changes or of the fingerprint only when it moved
+		mirror->Merge(std::move(rows), full || inlined_changed);
+		if (inlined_changed) {
+			mirror->inlined_count = meta.inlined_count;
+			mirror->inlined_checksum = meta.inlined_checksum;
+		}
+		if (!mirror->loaded) {
+			mirror->loaded = true;
+			mirror->base = meta.oldest;
+			gates.mirror_retry.Loaded();
+		}
+		// only a read of rows moves as_of: the fingerprint read of a held snapshot looked at no versioned
+		// table, so a snapshot committed since is still to be read
+		if (!held) {
+			mirror->as_of = MaxValue(mirror->as_of, meta.latest);
+		}
+		if (meta.oldest > mirror->base) {
+			mirror->Prune(meta.oldest);
+			mirror->base = meta.oldest;
+		}
+		mirror->Compact();
+		over_budget = mirror->rows->LiveRows() > CatalogMirrorRowBudget();
+		if (over_budget) {
+			gates.mirror_over_budget = true;
+			mirror->Clear();
+		} else if (snapshot.snapshot_id >= mirror->base && snapshot.snapshot_id <= mirror->as_of) {
+			gates.mirror_retry.Served();
+			catalog = AssembleCatalog(*mirror->rows, snapshot.snapshot_id, base_data_path, separator, v1_1);
+			answered = true;
+		}
+	};
+	try {
+		merge();
+	} catch (OutOfMemoryException &) {
+		refused = true;
 	}
-	const bool inlined_changed = count != mirror->inlined_count || checksum != mirror->inlined_checksum;
-	// a full read brings every inlined table, a read of changes or of the fingerprint only when it moved
-	mirror->Merge(rows, full || inlined_changed);
-	if (inlined_changed) {
-		mirror->inlined_count = count;
-		mirror->inlined_checksum = checksum;
+	if (refused) {
+		{
+			std::lock_guard<std::mutex> guard(mirror->lock);
+			mirror->Clear();
+		}
+		gates.mirror_retry.Refused();
 	}
-	if (!mirror->loaded) {
-		mirror->loaded = true;
-		mirror->base = oldest;
+	if (answered) {
+		return catalog;
 	}
-	// only a read of rows moves as_of: the fingerprint read of a held snapshot looked at no versioned
-	// table, so a snapshot committed since is still to be read
-	if (!held) {
-		mirror->as_of = MaxValue(mirror->as_of, latest);
+	if (refused || over_budget) {
+		// never under the mirror's lock: the object cache's comes second (specs/026 D8)
+		cache.Delete(key);
 	}
-	if (oldest > mirror->base) {
-		mirror->Prune(oldest);
-		mirror->base = oldest;
-	}
-	if (mirror->rows.size() > CatalogMirrorRowBudget()) {
-		mirror->over_budget = true;
-		mirror->rows.clear();
-		mirror->index.clear();
-		guard.unlock();
-		return at_snapshot();
-	}
-	if (snapshot.snapshot_id >= mirror->base && snapshot.snapshot_id <= mirror->as_of) {
-		return AssembleCatalog(mirror->Rows(), snapshot.snapshot_id, base_data_path, separator, v1_1);
-	}
-	guard.unlock();
-	// a snapshot past what the server just said is the latest, or before the oldest: not ours to answer
+	// or a snapshot past what the server just said is the latest, or before the oldest: not ours to answer
 	return at_snapshot();
 }
 
