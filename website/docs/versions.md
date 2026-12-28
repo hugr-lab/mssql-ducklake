@@ -9,7 +9,7 @@ One release line, bumped together in one commit:
 
 | piece | pin | role |
 | --- | --- | --- |
-| DuckDB | **v2.0.0** | the release line the extension is built and distributed for |
+| DuckDB | **v2.0.1** | the release line the extension is built and distributed for |
 | DuckLake | `main`, embedded at a named commit; catalog format **1.1** | compiled into the extension, unmodified |
 | mssql extension | **v0.3.0** or newer at runtime | the runtime pair: `mssql_exec`/`mssql_scan`, the catalog attach, the TDS codecs |
 

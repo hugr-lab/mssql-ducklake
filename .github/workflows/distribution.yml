@@ -2,10 +2,10 @@
 # same inputs. Full platform coverage (Windows MSVC/MinGW, musl, linux_arm64, ...) lives here; the
 # PR loop stays on ci.yml's Linux job.
 #
-# On the DuckDB 2.0 line: v2.0.0, the tag of the duckdb submodule's commit, with extension-ci-tools'
-# v2.0-cyanoptera, as community-extensions builds it. Without the tests: v2.0.0 is a lightweight tag,
-# so the test runner built from it names itself after the nearest annotated one (v2.0.0-alpha49307)
-# and refuses the v2.0.0 binaries; ci.yml runs the tests on the submodule.
+# On the DuckDB 2.0 line: v2.0.1, the tag of the duckdb submodule's commit, with extension-ci-tools'
+# v2.0-cyanoptera, as community-extensions builds it. Without the tests: v2.0.1 is a lightweight tag,
+# so the test runner built from it names itself after the nearest annotated one
+# and refuses the v2.0.1 binaries; ci.yml runs the tests on the submodule.
 name: Distribution build
 
 on:
@@ -26,12 +26,12 @@ jobs:
     uses: duckdb/extension-ci-tools/.github/workflows/_extension_distribution.yml@v2.0-cyanoptera
     with:
       extension_name: mssql_ducklake
-      duckdb_version: v2.0.0
+      duckdb_version: v2.0.1
       ci_tools_version: v2.0-cyanoptera
       # wasm is out: mssql (raw TDS sockets) does not exist there, and the manager is nothing
       # without it
       exclude_archs: 'wasm_mvp;wasm_eh;wasm_threads'
-      # the lightweight v2.0.0 tag: see the header
+      # the lightweight v2.0.1 tag: see the header
       skip_tests: true
 
   code-quality-check:
@@ -39,6 +39,6 @@ jobs:
     uses: duckdb/extension-ci-tools/.github/workflows/_extension_code_quality.yml@v2.0-cyanoptera
     with:
       extension_name: mssql_ducklake
-      duckdb_version: v2.0.0
+      duckdb_version: v2.0.1
       ci_tools_version: v2.0-cyanoptera
       format_checks: 'format;tidy'

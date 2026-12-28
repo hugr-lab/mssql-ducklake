@@ -8,7 +8,7 @@ sidebar_position: 2
 Stated as limitations, with where each stands. The specs linked are in the
 [repository](https://github.com/hugr-lab/mssql-ducklake/tree/main/specs).
 
-- **Experimental.** v0.2.0 for DuckDB v2.0.0, v0.1.2 for v1.5.6, from the community extensions
+- **Experimental.** v0.2.0 for DuckDB v2.0.1, v0.1.2 for v1.5.6, from the community extensions
   repository ([Releases](../releases.md)).
 - **Mutually exclusive with the stock `ducklake` extension**, and it must be loaded before the
   first `ATTACH 'ducklake:…'` ([why](../index.md#how-it-works)).

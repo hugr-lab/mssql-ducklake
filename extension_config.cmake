@@ -13,8 +13,8 @@ duckdb_extension_load(mssql_ducklake
 # The runtime dependency, as a loadable (DONT_LINK): production pairs the extension with the
 # distributed mssql artifact, so the tests do too - loaded by build path
 # (`LOAD '__BUILD_DIRECTORY__/extension/mssql/...'`); its openssl/simdutf arrive through the merged
-# vcpkg manifest. Pinned to mssql-extension main 6df11bc: v0.3.0's code on our duckdb (v2.0.0,
-# d54cbbe3df1). Built here from source, so the duckdb commit it names does not have to match ours.
+# vcpkg manifest. Pinned to mssql-extension main 6df11bc: v0.3.0's code. Built here from source
+# against our duckdb (v2.0.1), so the duckdb commit it names does not have to match ours.
 duckdb_extension_load(mssql
     GIT_URL https://github.com/hugr-lab/mssql-extension
     GIT_TAG 6df11bceb032624cbafb4be044a7f3bf5252739a
@@ -23,7 +23,7 @@ duckdb_extension_load(mssql
 # RECON (specs/015): the postgres arm of the bench. The 2.0-line duckdb is a dev build with no
 # published postgres_scanner, so it is built from source like mssql - a loadable, loaded by build
 # path. Not part of the release build. Pinned to the duckdb-postgres commit DuckDB's own extension
-# config names at our duckdb (c0f5a3c), on the v2.0-cyanoptera line.
+# config names at v2.0.0 (c0f5a3c), on the v2.0-cyanoptera line.
 # The distribution and release builds (extension-ci-tools' reusable workflow, which sets
 # DUCKDB_PLATFORM) leave it out: they ship mssql_ducklake, and postgres_scanner does not even link
 # on every platform there (MinGW). So do ci.yml and `make tidy-check`, through MSSQL_DUCKLAKE_NO_POSTGRES:

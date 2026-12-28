@@ -1,7 +1,7 @@
 # mssql_ducklake
 
 [![CI](https://github.com/hugr-lab/mssql-ducklake/actions/workflows/ci.yml/badge.svg)](https://github.com/hugr-lab/mssql-ducklake/actions/workflows/ci.yml)
-[![DuckDB](https://img.shields.io/static/v1?label=duckdb&message=v2.0.0&color=blue)](https://github.com/duckdb/duckdb/releases/tag/v2.0.0)
+[![DuckDB](https://img.shields.io/static/v1?label=duckdb&message=v2.0.1&color=blue)](https://github.com/duckdb/duckdb/releases/tag/v2.0.1)
 [![Latest release](https://img.shields.io/github/v/release/hugr-lab/mssql-ducklake?label=release&color=blue)](https://github.com/hugr-lab/mssql-ducklake/releases/latest)
 [![Docs](https://img.shields.io/badge/docs-hugr--lab.com%2Fdocs%2Fmssql--ducklake-1c7d78)](https://hugr-lab.com/docs/mssql-ducklake/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -31,7 +31,7 @@ ATTACH 'ducklake:mssql:Server=host,1433;Database=lake_meta;User Id=…;Password=
 
 **Status: experimental.** Installable with `INSTALL mssql_ducklake FROM community`:
 
-- v0.2.0 for DuckDB v2.0.0, with DuckLake catalog format 1.1;
+- v0.2.0 for DuckDB v2.0.1, with DuckLake catalog format 1.1;
 - v0.1.2 for DuckDB v1.5.6.
 
 In place:
@@ -51,7 +51,7 @@ upstream to DuckLake (the PostgreSQL manager is the in-tree precedent).
 
 One release line, bumped together:
 
-- duckdb `v2.0.0`;
+- duckdb `v2.0.1`;
 - ducklake `main` at a named commit, embedded;
 - mssql `v0.3.0` or newer at runtime.
 
