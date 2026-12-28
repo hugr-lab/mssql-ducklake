@@ -3,17 +3,27 @@
 #include "mssql_ducklake_extension.hpp"
 
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/file_system.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/extension_helper.hpp"
+#include "duckdb/main/settings.hpp"
 #include "mssql_catalog_lengths.hpp"
 #include "mssql_trace.hpp"
 #include "mssql_metadata_manager.hpp"
 #include "storage/ducklake_metadata_manager.hpp"
 
 #include <mutex>
+
+#ifdef _WIN32
+#include "duckdb/common/windows.hpp"
+#include "duckdb/common/windows_util.hpp"
+#else
+#include <dlfcn.h>
+#endif
 
 // DuckLake on SQL Server, batteries included (specs/002): this extension COMPILES DUCKLAKE IN -
 // the whole untouched pinned source - and adds the mssql metadata manager beside the built-in
@@ -40,6 +50,57 @@ void MssqlDucklakeVersionFun(DataChunk &args, ExpressionState &state, Vector &re
 #endif
 }
 
+//! The file this image was loaded from; empty when the platform does not say
+string OwnImagePath() {
+#ifdef _WIN32
+	HMODULE module = nullptr;
+	if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+	                        reinterpret_cast<LPCWSTR>(&OwnImagePath), &module)) {
+		return string();
+	}
+	wchar_t buffer[4096];
+	auto length = GetModuleFileNameW(module, buffer, 4096);
+	if (length == 0 || length >= 4096) {
+		return string();
+	}
+	return WindowsUtil::UnicodeToUTF8(buffer);
+#else
+	Dl_info info;
+	if (!dladdr(reinterpret_cast<void *>(&OwnImagePath), &info) || !info.dli_fname) {
+		return string();
+	}
+	return info.dli_fname;
+#endif
+}
+
+//! The user-added extension repository this extension was installed from, empty for any other install.
+//! DuckDB keeps those extensions at .../repositories/<name>/<extension>.duckdb_extension, and does not
+//! tell an extension being loaded which repository its LOAD named.
+string OwnRepository() {
+	auto parts = StringUtil::Split(StringUtil::Replace(OwnImagePath(), "\\", "/"), '/');
+	if (parts.size() < 3 || parts[parts.size() - 3] != "repositories") {
+		return string();
+	}
+	return parts[parts.size() - 2];
+}
+
+//! Bring in the mssql extension: from the repository this one came from, else as DuckDB autoloads. A
+//! plain autoload never looks into a user-added repository, and only this extension's own is tried:
+//! the user has already named it, so no other key becomes trusted.
+bool TryLoadMssql(DatabaseInstance &db) {
+	auto repository = OwnRepository();
+	if (!repository.empty() && Settings::Get<AutoloadKnownExtensionsSetting>(db)) {
+		try {
+			ExtensionLoadOptions options("mssql");
+			options.repository = repository;
+			ExtensionHelper::LoadExternalExtension(db, FileSystem::GetFileSystem(db), options);
+			return true;
+		} catch (std::exception &) { // NOLINT: not installed from there; the caller's error names the fix
+		}
+	}
+	return ExtensionHelper::TryAutoLoadExtension(db, "mssql");
+}
+
 void LoadInternal(ExtensionLoader &loader) {
 	auto &db = loader.GetDatabaseInstance();
 
@@ -54,10 +115,13 @@ void LoadInternal(ExtensionLoader &loader) {
 
 	// the manager's generated SQL runs through mssql_exec/mssql_scan, so the other half of the pair
 	// must be around before the first ducklake:mssql attach - fail here, with the fix, not there
-	if (!db.ExtensionIsLoaded("mssql") && !ExtensionHelper::TryAutoLoadExtension(db, "mssql")) {
-		throw MissingExtensionException("mssql_ducklake needs the mssql extension (the metadata manager's SQL runs "
-		                                "through mssql_exec/mssql_scan). Run: INSTALL mssql FROM community; LOAD "
-		                                "mssql; and then LOAD mssql_ducklake;");
+	if (!db.ExtensionIsLoaded("mssql") && !TryLoadMssql(db)) {
+		auto repository = OwnRepository();
+		auto from = repository.empty() ? string("community") : repository;
+		throw MissingExtensionException(
+		    "mssql_ducklake needs the mssql extension (the metadata manager's SQL runs through "
+		    "mssql_exec/mssql_scan). Run: INSTALL mssql FROM %s; LOAD mssql%s; and then LOAD mssql_ducklake%s;",
+		    from, repository.empty() ? "" : " FROM " + repository, repository.empty() ? "" : " FROM " + repository);
 	}
 
 	// the full ducklake surface: the `ducklake` ATTACH prefix, ducklake_* functions, secret type,
