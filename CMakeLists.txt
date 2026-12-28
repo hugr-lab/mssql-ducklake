@@ -55,6 +55,8 @@ set(EXTENSION_SOURCES
     src/mssql_catalog_lengths.cpp
     src/mssql_trace.cpp
     src/mssql_catalog_load.cpp
+    src/mssql_catalog_registry.cpp
+    src/mssql_host_allocator.cpp
     ${ALL_OBJECT_FILES})
 
 build_static_extension(${TARGET_NAME} ${EXTENSION_SOURCES})

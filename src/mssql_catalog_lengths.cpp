@@ -1,4 +1,5 @@
 #include "mssql_catalog_lengths.hpp"
+#include "mssql_catalog_registry.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/exception.hpp"
@@ -15,8 +16,6 @@
 #include "storage/ducklake_secret.hpp"
 #include "duckdb/main/secret/secret.hpp"
 #include "storage/ducklake_transaction.hpp"
-
-#include <mutex>
 
 namespace duckdb {
 
@@ -303,12 +302,6 @@ string VarcharOf(int64_t length) {
 
 namespace {
 
-std::mutex requested_lock;
-unordered_map<const AttachedDatabase *, CatalogLengths> &Requested() {
-	static unordered_map<const AttachedDatabase *, CatalogLengths> requested;
-	return requested;
-}
-
 //! DuckLake's own handler, called after META_LIMITS is out
 attach_function_t ducklake_attach = nullptr;
 
@@ -413,23 +406,17 @@ unique_ptr<Catalog> AttachWithLimits(optional_ptr<StorageExtensionInfo> storage_
 		options.options["meta_preload"] = Value::BOOLEAN(true);
 		options.options["meta_schema_filter"] = Value(pattern);
 	}
-	{
-		// the same AttachedDatabase the manager meets as its catalog's GetAttached(); a re-attach under
-		// the same address replaces the entry
-		std::lock_guard<std::mutex> guard(requested_lock);
-		Requested()[&db] = lengths;
+	// under the same AttachedDatabase the manager meets as its catalog's GetAttached()
+	RememberRequestedLengths(db, lengths);
+	try {
+		return ducklake_attach(storage_info, context, db, name, info, options);
+	} catch (...) {
+		ForgetRequestedLengths(db);
+		throw;
 	}
-	return ducklake_attach(storage_info, context, db, name, info, options);
 }
 
 } // namespace
-
-CatalogLengths RequestedLengths(const AttachedDatabase &db) {
-	std::lock_guard<std::mutex> guard(requested_lock);
-	auto &requested = Requested();
-	auto entry = requested.find(&db);
-	return entry == requested.end() ? CatalogLengths() : entry->second;
-}
 
 void WatchDuckLakeAttach(DBConfig &config) {
 	auto storage = StorageExtension::Find(config, "ducklake");
@@ -514,6 +501,20 @@ WHERE t.schema_id = SCHEMA_ID(N'%s') AND t.name LIKE N'ducklake[_]%%' AND t.name
 			bind->rows.push_back({Value(kind), Value(name), value});
 		}
 	}
+	// what this DuckDB keeps in memory for the catalog (specs/026 D9)
+	auto &instance = DatabaseInstance::GetDatabase(context);
+	auto &cache = instance.GetObjectCache();
+	auto oid = ducklake_catalog.GetAttached().oid;
+	auto mirror = CatalogMirrorUsage(cache, oid);
+	auto stats = GlobalStatsUsage(cache, oid);
+	auto add = [&](const char *name, idx_t value) {
+		bind->rows.push_back({Value("cache"), Value(name), Value(to_string(value))});
+	};
+	add("attached_catalogs", RegisteredCatalogCount(instance));
+	add("catalog_mirror_bytes", mirror.bytes);
+	add("catalog_mirror_rows", mirror.entries);
+	add("global_stats_bytes", stats.bytes);
+	add("global_stats_tables", stats.entries);
 	return std::move(bind);
 }
 

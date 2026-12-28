@@ -1,0 +1,123 @@
+# name: test/sql/integration/cache_registry.test
+# description: what an ATTACH keeps in memory is reported, and goes once it is detached (specs/026 D7, D9)
+# group: [integration]
+
+require-env MSSQL_DUCKLAKE_TEST_DSN
+
+require parquet
+
+statement ok
+SET autoload_known_extensions = false;
+
+statement ok
+LOAD '__BUILD_DIRECTORY__/extension/mssql/mssql.duckdb_extension';
+
+statement ok
+LOAD '__BUILD_DIRECTORY__/extension/mssql_ducklake/mssql_ducklake.duckdb_extension';
+
+statement ok
+ATTACH '${MSSQL_DUCKLAKE_TEST_DSN}' AS srv (TYPE mssql);
+
+statement ok
+SELECT mssql_exec('srv', '
+DECLARE @sql NVARCHAR(MAX) = N'''';
+SELECT @sql += N''DROP TABLE '' + QUOTENAME(s.name) + N''.'' + QUOTENAME(t.name) + N'';''
+FROM sys.tables t JOIN sys.schemas s ON s.schema_id = t.schema_id WHERE s.name = ''cache_registry'';
+EXEC sp_executesql @sql;
+IF SCHEMA_ID(''cache_registry'') IS NULL EXEC(''CREATE SCHEMA cache_registry'');');
+
+statement ok
+ATTACH 'ducklake:mssql:${MSSQL_DUCKLAKE_TEST_DSN}' AS a (DATA_PATH '__TEST_DIR__/cache_registry', METADATA_SCHEMA 'cache_registry', META_LIMITS {'name_length': 200});
+
+statement ok
+CREATE TABLE a.t(i BIGINT, v VARCHAR);
+
+statement ok
+INSERT INTO a.t SELECT r, 'x' || r FROM range(100) t(r);
+
+statement ok
+INSERT INTO a.t SELECT r, 'y' || r FROM range(100) t(r);
+
+query I
+SELECT count(*) FROM a.t;
+----
+200
+
+# the limits asked for reached the shaping through the registry
+query I
+SELECT value FROM mssql_ducklake_catalog_info('a') WHERE kind = 'limit' AND name = 'name_length';
+----
+200
+
+query II
+SELECT name, value::BIGINT > 0 FROM mssql_ducklake_catalog_info('a') WHERE kind = 'cache' ORDER BY name;
+----
+attached_catalogs	true
+catalog_mirror_bytes	true
+catalog_mirror_rows	true
+global_stats_bytes	true
+global_stats_tables	true
+
+query I
+SELECT value FROM mssql_ducklake_catalog_info('a') WHERE kind = 'cache' AND name = 'attached_catalogs';
+----
+1
+
+# a second attach keeps its own
+statement ok
+ATTACH 'ducklake:mssql:${MSSQL_DUCKLAKE_TEST_DSN}' AS b (DATA_PATH '__TEST_DIR__/cache_registry', METADATA_SCHEMA 'cache_registry');
+
+query I
+SELECT count(*) FROM b.t;
+----
+200
+
+query I
+SELECT value FROM mssql_ducklake_catalog_info('b') WHERE kind = 'cache' AND name = 'attached_catalogs';
+----
+2
+
+# detached: the next catalog's first use removes what they kept, however many went
+statement ok
+DETACH a;
+
+statement ok
+DETACH b;
+
+loop i 0 3
+
+statement ok
+ATTACH 'ducklake:mssql:${MSSQL_DUCKLAKE_TEST_DSN}' AS c${i} (DATA_PATH '__TEST_DIR__/cache_registry', METADATA_SCHEMA 'cache_registry');
+
+query I
+SELECT count(*) FROM c${i}.t;
+----
+200
+
+query I
+SELECT value FROM mssql_ducklake_catalog_info('c${i}') WHERE kind = 'cache' AND name = 'attached_catalogs';
+----
+1
+
+statement ok
+DETACH c${i};
+
+endloop
+
+# an ATTACH that fails leaves nothing behind
+statement error
+ATTACH 'ducklake:mssql:${MSSQL_DUCKLAKE_TEST_DSN}' AS d (DATA_PATH '__TEST_DIR__/cache_registry', METADATA_SCHEMA 'cache_registry', META_LIMITS {'name_length': 100}, NO_SUCH_OPTION 1);
+----
+
+statement ok
+ATTACH 'ducklake:mssql:${MSSQL_DUCKLAKE_TEST_DSN}' AS e (DATA_PATH '__TEST_DIR__/cache_registry', METADATA_SCHEMA 'cache_registry');
+
+query I
+SELECT count(*) FROM e.t;
+----
+200
+
+query I
+SELECT value FROM mssql_ducklake_catalog_info('e') WHERE kind = 'cache' AND name = 'attached_catalogs';
+----
+1

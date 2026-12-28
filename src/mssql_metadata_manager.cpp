@@ -1,5 +1,6 @@
 #include "mssql_metadata_manager.hpp"
 #include "mssql_metadata_internal.hpp"
+#include "mssql_catalog_registry.hpp"
 #include "duckdb/storage/object_cache.hpp"
 
 #include "common/ducklake_types.hpp"
@@ -305,12 +306,13 @@ void MSSQLMetadataManager::EnsureReady() {
 		return;
 	}
 	auto &cache = ObjectCache::GetObjectCache(*client_context);
-	auto key = StringUtil::Format("mssql_ducklake:ready:%llu", catalog.GetAttached().oid);
+	auto key = CatalogReadyKey(catalog.GetAttached().oid);
 	if (auto entry = cache.Get<MSSQLCatalogReadyEntry>(key)) {
 		stats_length = entry->stats_length;
 		ready = true;
 		return;
 	}
+	RegisterCatalogUse(catalog.GetAttached());
 	// two transactions of one attach finding it unready together would both shape - harmless, the
 	// shaping is idempotent, but it is two batches of DDL; one of them waits instead
 	static mutex readiness_lock;

@@ -1,6 +1,6 @@
 # Spec 026: the extension's memory in DuckDB's pool
 
-- **Status**: draft
+- **Status**: in progress (PR 1: D1, D7, D9)
 - **Date**: 2026-12-28
 - **Author**: vgsml, with Claude
 
@@ -30,7 +30,7 @@ This follows spec 102 of the mssql extension, which does the same for the other 
 - **The mirror.** Its entry reports no size, so DuckDB files it with the entries it neither counts nor evicts.
   A row is 264 bytes and its strings, plus an index entry with a text key: about 340 bytes. By that rate the
   1000-table bench's 60,000 rows are about 20 MB, and the budget of 1,000,000 rows about 340 MB. Spec 020
-  calls it "a few MB". These figures are computed from the structures; PR 1 measures them.
+  calls it "a few MB". The rate is measured (below), the two totals are computed from it.
 - **After DETACH** nothing deletes it. The key is the attached database's oid, which is never used again, so
   each ATTACH/DETACH cycle leaves a whole mirror behind until the instance closes.
 - **The stats.** The object cache asks an entry's size once, when it is inserted. That is before the first
@@ -39,6 +39,23 @@ This follows spec 102 of the mssql extension, which does the same for the other 
 - **`Requested()`** is keyed by the address of an `AttachedDatabase`. An entry stays after the database is
   gone. Every DuckLake ATTACH writes its own entry, so a reused address is overwritten, not misread; what is
   wrong is only that the map grows.
+
+### Measured (PR 1)
+
+A lake of 300 tables of 41 columns, 20 rows inlined in each; macOS arm64, DuckDB 2.0.1. Sizes from `catalog_info`,
+the heap from the system's `heap`.
+
+| | |
+| --- | --- |
+| the mirror | 12,901 rows, 4.4 MB: 340 bytes a row |
+| the stats | 300 tables, 1.4 MB: 4.7 KB a table, 115 bytes a column |
+| the process's heap after a first read, mirror on / off | 31.2 / 26.1 MB |
+| kept by each ATTACH, read, DETACH in one process, before D7 | 18.8 MB |
+| the same, after D7 | 12.1 MB |
+
+What still grows after D7 is DuckLake's own schema cache (about 14 MB a cycle by `duckdb_memory()`'s
+`OBJECT_CACHE`): counted, and evicted when memory is needed. The process's memory on Linux before and after D1 is
+not measured yet.
 
 ### Every connection loads for itself
 
@@ -137,12 +154,17 @@ once a mirror has served 256 loads. The numbers are first guesses, to be measure
 
 ### D7. Nothing stays after DETACH
 
-An instance-wide entry in the object cache lists our ATTACHes: the oid, a weak pointer to the
-`AttachedDatabase`, and the limits asked for in `META_LIMITS`. It replaces the static `Requested()`. The weak
+An instance-wide entry in the object cache lists our ATTACHes by the `AttachedDatabase`'s address: its oids, a
+weak pointer to it, and the limits asked for in `META_LIMITS`. It replaces the static `Requested()`. The weak
 pointer is taken at the catalog's first use: the ATTACH handler runs inside the database's constructor, before
-there is one to take. Each first use of a catalog deletes the entries of databases that are gone.
+there is one to take. Each DuckLake ATTACH and each first use of a catalog deletes the entries of databases that
+are gone.
 
-DuckLake's `OnDetach` is not ours to extend, so the memory goes at the next catalog's first use, or
+**Two oids for one ATTACH**, found while implementing: DuckLake initializes under the oid of the constructor, and
+`DatabaseManager::FinalizeAttach` then gives the database another. What was cached during the ATTACH is never found
+again after it. The registry keeps both, or the first one's entries would stay.
+
+DuckLake's `OnDetach` is not ours to extend, so the memory goes at the next ATTACH or first use, or
 earlier when DuckDB evicts. Until then it is counted.
 
 ### D8. Locks
@@ -158,7 +180,8 @@ The entry's lock is taken first, the object cache's second, because an allocatio
 ### D9. Seeing it
 
 `mssql_ducklake_catalog_info('lake')` gains rows of a new kind, `cache`: the mirror's rows and bytes, the
-stats' tables and bytes, and how often each was dropped. `duckdb_memory()` shows them under `ALLOCATOR`,
+stats' tables and bytes, the attached catalogs, and how often each cache was dropped (with the dropping itself:
+PR 3 and 4). `duckdb_memory()` shows them under `ALLOCATOR`,
 together with everything else of that tag.
 
 ### D10. One load at a time
@@ -225,8 +248,9 @@ of a call, through `malloc`, and is not counted. What DuckLake then keeps is cou
   middle: another takes over and nobody else fails.
 - **No cycle.** One connection shapes or writes and then loads the catalog while another's load is blocked on its
   locks: both finish, well before the 30 seconds.
-- **One allocator.** The built file is loaded into a host with an allocator of its own (Linux, macOS, Windows),
-  as the mssql extension's `test_loadable_allocator.cpp` does.
+- **One allocator.** The built file is loaded into a host with an allocator of its own (`make test-allocator`,
+  Linux and macOS: it tells the caller by `dladdr`, which Windows lacks), as the mssql extension's
+  `test_loadable_allocator.cpp` does.
 - **No slower.** The 1000-table scale bench, interleaved with `main`: `create_tables`, `first_commits`,
   `second_commits`, `flush_inlined`, `evolution`. Within noise, and the commits should gain from D4.
 - **On Linux**, the process's memory after the bench, before and after D1.

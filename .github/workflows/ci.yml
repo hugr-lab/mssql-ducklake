@@ -116,6 +116,10 @@ jobs:
           build/release/test/unittest 'test/sql/*' 2>&1 | tee suite.log
           scripts/ci/assert_ran.sh suite.log 2 6
 
+      # specs/026 D1: loaded into a host with an allocator of its own, the extension uses that one
+      - name: One allocator with the host
+        run: make test-allocator
+
       # waits for the server started above, runs the init, then the server-backed suite under its own
       # floor (the Makefile's, which forbids the require-env skip on a runner that has the server)
       - name: Integration suite (SQL Server)
@@ -192,6 +196,9 @@ jobs:
         run: |
           build/release/test/unittest 'test/sql/*' 2>&1 | tee suite.log
           scripts/ci/assert_ran.sh suite.log 2 6
+
+      - name: One allocator with the host
+        run: make test-allocator
 
       - name: Upload extension artifact
         uses: actions/upload-artifact@v7

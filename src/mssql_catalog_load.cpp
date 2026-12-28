@@ -1,5 +1,6 @@
 #include "mssql_metadata_manager.hpp"
 #include "mssql_metadata_internal.hpp"
+#include "mssql_catalog_registry.hpp"
 
 #include <algorithm>
 #include <mutex>
@@ -710,6 +711,26 @@ struct MSSQLCatalogMirror : public ObjectCacheEntry {
 		}
 	}
 
+	CacheUsage Usage() const {
+		CacheUsage usage;
+		usage.bytes = sizeof(*this) + rows.capacity() * sizeof(rows[0]) + index.bucket_count() * sizeof(void *);
+		for (auto &row : rows) {
+			if (!row) {
+				continue;
+			}
+			usage.entries++;
+			usage.bytes += sizeof(CatalogRow) + StringHeapBytes(row->uuid);
+			for (auto &text : row->strings) {
+				usage.bytes += StringHeapBytes(text);
+			}
+		}
+		for (auto &entry : index) {
+			// the node: its key and value, the next pointer and the hash
+			usage.bytes += sizeof(entry) + 2 * sizeof(void *) + StringHeapBytes(entry.first);
+		}
+		return usage;
+	}
+
 	vector<reference<const CatalogRow>> Rows() const {
 		vector<reference<const CatalogRow>> out;
 		out.reserve(rows.size());
@@ -738,6 +759,15 @@ vector<CatalogRow> ReadCatalogRows(QueryResult &result) {
 }
 
 } // namespace
+
+CacheUsage CatalogMirrorUsage(ObjectCache &cache, idx_t oid) {
+	auto mirror = cache.Get<MSSQLCatalogMirror>(CatalogMirrorKey(oid));
+	if (!mirror) {
+		return CacheUsage();
+	}
+	std::lock_guard<std::mutex> guard(mirror->lock);
+	return mirror->Usage();
+}
 
 DuckLakeCatalogInfo MSSQLMetadataManager::GetCatalogForSnapshot(DuckLakeSnapshot snapshot) {
 	if (CatalogStatementDisabled()) {
@@ -785,7 +815,7 @@ DuckLakeCatalogInfo MSSQLMetadataManager::LoadCatalog(DuckLakeSnapshot snapshot)
 		return at_snapshot();
 	}
 	auto &cache = ObjectCache::GetObjectCache(*client_context);
-	auto key = StringUtil::Format("mssql_ducklake:catalog_mirror:%llu", ducklake_catalog.GetAttached().oid);
+	auto key = CatalogMirrorKey(ducklake_catalog.GetAttached().oid);
 	auto mirror = cache.GetOrCreate<MSSQLCatalogMirror>(key);
 
 	bool full;

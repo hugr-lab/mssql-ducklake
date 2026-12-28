@@ -12,6 +12,7 @@
 #include "duckdb/main/extension_helper.hpp"
 #include "duckdb/main/settings.hpp"
 #include "mssql_catalog_lengths.hpp"
+#include "mssql_host_allocator.hpp"
 #include "mssql_trace.hpp"
 #include "mssql_metadata_manager.hpp"
 #include "storage/ducklake_metadata_manager.hpp"
@@ -179,6 +180,8 @@ std::string MssqlDucklakeExtension::Version() const {
 extern "C" {
 
 DUCKDB_CPP_EXTENSION_ENTRY(mssql_ducklake, loader) {
+	// here and not in LoadInternal: a build with the extension linked in has the process's allocator already
+	duckdb::UseHostAllocator(duckdb::DBConfig::GetConfig(loader.GetDatabaseInstance()));
 	duckdb::LoadInternal(loader);
 }
 }
