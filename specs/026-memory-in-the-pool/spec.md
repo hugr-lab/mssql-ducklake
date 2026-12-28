@@ -11,7 +11,8 @@ What this extension keeps between statements is to be allocated by DuckDB's allo
 (specs/020), is invisible to DuckDB and never given up, and the next one, the global stats (specs/019), is
 counted as 1 KB whatever it holds. Both move into memory of the buffer allocator. A cache that is dropped
 or refused memory costs a read from SQL Server, never a failed query. The extension also stops using its
-own copy of DuckDB's default allocator, which the whole embedded DuckLake runs on.
+own copy of DuckDB's default allocator, which the whole embedded DuckLake runs on. And a cache is loaded by
+one connection at a time: the others wait for it instead of reading the same rows.
 
 This follows spec 102 of the mssql extension, which does the same for the other half of the pair.
 
@@ -38,6 +39,14 @@ This follows spec 102 of the mssql extension, which does the same for the other 
 - **`Requested()`** is keyed by the address of an `AttachedDatabase`. An entry stays after the database is
   gone. Every DuckLake ATTACH writes its own entry, so a reused address is overwritten, not misread; what is
   wrong is only that the map grows.
+
+### Every connection loads for itself
+
+A cache's round trips run without its lock, and nothing says that one is under way. So when the mirror is empty,
+every connection that needs the catalog reads the whole history, and every one but the first merges rows that are
+there already. The same goes for catching up after a commit, and for the stats. Today it happens once per ATTACH;
+with caches that DuckDB may drop, it would happen after each drop, when memory is short, each reader holding a
+whole result.
 
 ### The allocator
 
@@ -124,7 +133,7 @@ statement for the catalog, the base's query for the stats. Any other exception g
 **No thrashing.** A mirror that is refused or evicted would otherwise be read whole, dropped and read again
 on every load. The ready marker, which outlives it, keeps the count: after a refusal or an eviction, the next
 16 catalog loads of that ATTACH use phase A's statement, doubling to 256 while it repeats, and starting over
-once a mirror has served 256 loads. The numbers are first guesses, to be measured in PR 2.
+once a mirror has served 256 loads. The numbers are first guesses, to be measured in PR 3.
 
 ### D7. Nothing stays after DETACH
 
@@ -152,6 +161,40 @@ The entry's lock is taken first, the object cache's second, because an allocatio
 stats' tables and bytes, and how often each was dropped. `duckdb_memory()` shows them under `ALLOCATOR`,
 together with everything else of that tag.
 
+### D10. One load at a time
+
+Per ATTACH, one connection at a time loads the mirror, and one the stats (singleflight). A load is the full read or
+the catch-up. The others wait, and then **start over from the top**: usually the cache now covers their snapshot; if
+it does not, one of them loads next.
+
+- **What needs no load: a snapshot the cache already covers** (`as_of` at or past the caller's snapshot). The mirror
+  works this way today. The stats do not: every call asks for the changes since `as_of`, and in a queue those reads
+  would run one after another, slowing concurrent commits. So a covered call answers from the stats without a round
+  trip. That is right for the caller: it is what a read at its snapshot would have found or newer, as the base's
+  query is, and a commit that lost the race for its snapshot id retries at a newer one. PR 2 has to show it under
+  `test-concurrent`.
+- **What is not shared: the fingerprint read** of a held snapshot (020 B2). The inlined data tables change without
+  a snapshot, so a read that began before the caller asked may miss a table the caller has just registered. Each
+  caller makes its own, about 1 ms. After a wait the caller comes to this read anyway, so the mirror's answer is as
+  fresh as today.
+- **Who never waits: a transaction that may hold locks on the server.** The loader could be blocked on those very
+  locks. SQL Server sees only its half of such a cycle, the other half being a wait in this process, and would never
+  break it. A transaction that has written passes the caches by already (`wrote_in_transaction`), but that flag does
+  not cover the shaping and the migration, which take locks on the transaction's connection. One flag for all of
+  them, set before the first such statement, the appender's writes and the server-side commit's `UPDLOCK`
+  included; with it set, a call reads for itself.
+- **The wait ends** when the loader finishes or fails, when the waiting query is interrupted, or after 30 seconds;
+  after that the caller reads for itself. The limit is only a guard against a cycle nobody foresaw.
+- **An error is the loader's alone.** A cancelled query or a lost connection says nothing about the others: they
+  wake and one of them loads. A load refused for memory (D6) sets the back-off first, so those that wake use phase
+  A's statement and do not try the same load in turn.
+- **Where it lives:** in the ready marker, not in the cache. The marker is never evicted, so a mirror dropped in the
+  middle of a load does not start a second one beside it. Its lock is held only to look and to mark, never over a
+  round trip or an allocation. The end of a load is marked by a guard object, on every way out.
+
+Two attaches of one lake load separately, as they cache separately. DuckLake still builds its own schema entry in
+every connection that missed it: that is its code, above the manager.
+
 ### What stays outside
 
 DuckLake takes the catalog and the stats as `std::string`, `vector` and `map`. That copy exists for the length
@@ -177,6 +220,11 @@ of a call, through `malloc`, and is not counted. What DuckLake then keeps is cou
   mirror, with the verify switch on.
 - **Lifetimes.** ASan on Linux: DETACH and closing the instance while another connection reads the catalog,
   and eviction in the middle of an update, with `make test-concurrent`'s writers.
+- **One load.** Sixteen connections ask for the catalog of a freshly attached lake at once: the trace shows one
+  `HISTORY` statement. The same after an eviction, and for the stats' full read. The loader is cancelled in the
+  middle: another takes over and nobody else fails.
+- **No cycle.** One connection shapes or writes and then loads the catalog while another's load is blocked on its
+  locks: both finish, well before the 30 seconds.
 - **One allocator.** The built file is loaded into a host with an allocator of its own (Linux, macOS, Windows),
   as the mssql extension's `test_loadable_allocator.cpp` does.
 - **No slower.** The 1000-table scale bench, interleaved with `main`: `create_tables`, `first_commits`,
@@ -186,9 +234,11 @@ of a call, through `malloc`, and is not counted. What DuckLake then keeps is cou
 ## Tasks
 
 1. **PR 1:** measurements of today's state (the sizes above, Linux RSS); D1, D7, D9.
-2. **PR 2:** the mirror: D3, D5, D6, D8.
-3. **PR 3:** the stats: D4, on the same rules.
-4. The docs: a section on memory in `website/docs/performance.md`; spec 020's "never evicted" and "a few MB"
+2. **PR 2:** one load at a time (D10), for both caches as they are now. It is useful by itself, and must be there
+   before DuckDB may drop them.
+3. **PR 3:** the mirror: D3, D5, D6, D8.
+4. **PR 4:** the stats: D4, on the same rules.
+5. The docs: a section on memory in `website/docs/performance.md`; spec 020's "never evicted" and "a few MB"
    point here.
 
 ## Alternatives considered
@@ -201,6 +251,10 @@ of a call, through `malloc`, and is not counted. What DuckLake then keeps is cou
   the entry again.
 - **A limit setting of our own**, as the mssql extension's `mssql_catalog_cache_limit`. It needs one because
   its cache is not evictable. Ours is.
+- **Holding the cache's lock over the round trip.** The shortest singleflight, but a wait on a mutex cannot be
+  interrupted or bounded, and readers of snapshots the mirror already holds would wait too.
+- **Handing the loader's result to the waiters**, as a singleflight usually does. The result is the cache itself, and
+  a waiter's snapshot may be newer than the loader's.
 - **Dropping the mirror table by table.** Its answer for a snapshot needs all of it.
 
 ## Follow-ups
