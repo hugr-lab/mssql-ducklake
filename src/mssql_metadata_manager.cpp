@@ -28,7 +28,10 @@ bool MSSQLMetadataManager::SupportsAppender() const {
 	// The appender writes file statistics as they are, past the commit batch that bounds them: a
 	// commit carrying a min or max longer than the catalog's stats_length takes the batch instead,
 	// the rest keep the appender (specs/018).
-	return !AppenderDisabled() && !HasStatsPastBound();
+	// Asked once, right before the appender writes: from there the transaction holds locks on the server.
+	const bool appends = !AppenderDisabled() && !HasStatsPastBound();
+	holds_server_locks = holds_server_locks || appends;
+	return appends;
 }
 
 bool MSSQLMetadataManager::HasStatsPastBound() const {
@@ -199,6 +202,7 @@ unique_ptr<QueryResult> MSSQLMetadataManager::TracedQuery(Connection &connection
 }
 
 void MSSQLMetadataManager::RunServerSide(const string &tsql, const string &context) {
+	wrote_in_transaction = true;
 	RunOn(transaction.GetConnection(), tsql, context);
 }
 
@@ -282,6 +286,7 @@ public:
 	}
 	//! the catalog's bound on statistics strings, 0 for MAX (specs/018)
 	int64_t stats_length = 0;
+	shared_ptr<CatalogLoadGates> load_gates = make_shared_ptr<CatalogLoadGates>();
 };
 
 void MSSQLMetadataManager::ProbeServerCapabilities() {
@@ -309,6 +314,7 @@ void MSSQLMetadataManager::EnsureReady() {
 	auto key = CatalogReadyKey(catalog.GetAttached().oid);
 	if (auto entry = cache.Get<MSSQLCatalogReadyEntry>(key)) {
 		stats_length = entry->stats_length;
+		load_gates = entry->load_gates;
 		ready = true;
 		return;
 	}
@@ -319,6 +325,7 @@ void MSSQLMetadataManager::EnsureReady() {
 	lock_guard<mutex> guard(readiness_lock);
 	if (auto entry = cache.Get<MSSQLCatalogReadyEntry>(key)) {
 		stats_length = entry->stats_length;
+		load_gates = entry->load_gates;
 		ready = true;
 		return;
 	}
@@ -363,6 +370,7 @@ void MSSQLMetadataManager::EnsureReady() {
 		entry->stats_length = LengthOf(LengthClass::STATS, CatalogLengths::Parse(markers.limits));
 	}
 	stats_length = entry->stats_length;
+	load_gates = entry->load_gates;
 	cache.Put(key, entry);
 	ready = true;
 }

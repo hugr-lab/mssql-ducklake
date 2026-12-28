@@ -763,8 +763,9 @@ vector<DuckLakeGlobalStatsInfo> MSSQLMetadataManager::GetGlobalTableStats(DuckLa
 	// server, plus the S locks it takes on every other writer's rows inside a writing transaction
 	// (deadlocks, error 1205, with eight concurrent writers). A transaction that has written may be
 	// reading its own uncommitted state: it reads past the cache, as the base does.
+	EnsureReady();
 	auto client_context = transaction.context.lock();
-	if (StatsCacheDisabled() || wrote_in_transaction || !client_context) {
+	if (StatsCacheDisabled() || wrote_in_transaction || !client_context || !load_gates) {
 		return DuckLakeMetadataManager::GetGlobalTableStats(snapshot);
 	}
 	auto &cache = ObjectCache::GetObjectCache(*client_context);
@@ -772,8 +773,41 @@ vector<DuckLakeGlobalStatsInfo> MSSQLMetadataManager::GetGlobalTableStats(DuckLa
 	auto entry = cache.GetOrCreate<MSSQLGlobalStatsEntry>(key);
 	const bool v1_1 = transaction.GetCatalog().SupportsV1_1Metadata();
 
+	auto answer = [](const map<TableIndex, DuckLakeGlobalStatsInfo> &tables) {
+		vector<DuckLakeGlobalStatsInfo> out;
+		out.reserve(tables.size());
+		for (auto &table : tables) {
+			out.push_back(table.second);
+		}
+		return out;
+	};
+
+	// A snapshot the cache has caught up to is answered from it: what a read would find now is that or newer, and a
+	// commit that builds on stats already behind loses the race for its snapshot id and retries at a newer one. For
+	// the rest one connection at a time reads the server, the others wait and look again (specs/026 D10).
+	LoadTurn turn;
+	const auto deadline = LoadGate::Deadline();
+	while (true) {
+		{
+			std::lock_guard<std::mutex> guard(entry->lock);
+			if (entry->loaded && entry->as_of >= snapshot.snapshot_id) {
+				return answer(entry->tables);
+			}
+		}
+		if (turn || holds_server_locks) {
+			break;
+		}
+		auto entered = load_gates->stats.Enter(*client_context, deadline);
+		if (entered == LoadGate::Entry::GAVE_UP) {
+			return DuckLakeMetadataManager::GetGlobalTableStats(snapshot);
+		}
+		if (entered == LoadGate::Entry::TURN) {
+			turn.Take(load_gates->stats); // and look once more: a load may have ended just before
+		}
+	}
+
 	// The cached state, copied out: the round trips below run without the lock, so a transaction
-	// waiting on another's uncommitted rows never holds every other transaction of the process up.
+	// waiting on another's uncommitted rows never holds up those the cache can answer.
 	bool loaded;
 	idx_t base_as_of;
 	map<TableIndex, DuckLakeGlobalStatsInfo> tables;
@@ -869,11 +903,7 @@ vector<DuckLakeGlobalStatsInfo> MSSQLMetadataManager::GetGlobalTableStats(DuckLa
 		}
 	}
 
-	vector<DuckLakeGlobalStatsInfo> out;
-	out.reserve(tables.size());
-	for (auto &table : tables) {
-		out.push_back(table.second);
-	}
+	auto out = answer(tables);
 	// Kept only if nobody moved the cache meanwhile: this answer is right for this transaction either
 	// way, and of two updates from the same state the later one is as good as the first.
 	{

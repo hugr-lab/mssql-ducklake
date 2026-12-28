@@ -6,6 +6,7 @@
 #include "duckdb/common/unordered_set.hpp"
 #include "duckdb/main/connection.hpp"
 #include "mssql_catalog_lengths.hpp"
+#include "mssql_load_gate.hpp"
 #include "storage/ducklake_metadata_manager.hpp"
 
 namespace duckdb {
@@ -141,8 +142,12 @@ public:
 	//! the rows kept are never wrong, only behind - and other nodes' commits are read from the server.
 	DuckLakeCatalogInfo GetCatalogForSnapshot(DuckLakeSnapshot snapshot) override;
 	//! this transaction has written to the catalog: what it reads may be its own uncommitted state,
-	//! which the shared stats cache must neither serve nor keep
+	//! which the shared caches must neither serve nor keep. The shaping counts as a write
 	bool wrote_in_transaction = false;
+	//! this transaction may hold locks on the server without having written what the caches keep: a commit's
+	//! data files go through the appender before its stats are read. It still uses the caches, but never waits
+	//! for another's load, which may be waiting for those locks (specs/026 D10)
+	mutable bool holds_server_locks = false;
 
 	bool CanSkipSnapshotFetch(const TransactionChangeInformation &changes) const override;
 	//! The client merge's statistics for the commit being applied, read under the apply's lock.
@@ -279,6 +284,8 @@ private:
 	void RequireUtf8Collation();
 	//! This manager has already found the attach ready - one check per transaction at most.
 	bool ready = false;
+	//! the attach's load gates, once it is ready
+	shared_ptr<CatalogLoadGates> load_gates;
 	//! The shape this build of the extension wants. Bumped whenever EnsureCatalogShape changes what
 	//! it produces - a column type, a key, an index, a database option - so that a catalog shaped by
 	//! an older build is brought up to it on the next attach instead of being left as it was. Starts

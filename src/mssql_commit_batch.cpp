@@ -1330,6 +1330,7 @@ unique_ptr<QueryResult> MSSQLMetadataManager::RewriteWriteStatement(string query
 			    "recognise (specs/014): %s",
 			    statement);
 		}
+		wrote_in_transaction = true; // the base writes it
 		return nullptr;
 	}
 	wrote_in_transaction = true;

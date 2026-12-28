@@ -1,6 +1,6 @@
 # Spec 026: the extension's memory in DuckDB's pool
 
-- **Status**: in progress (PR 1: D1, D7, D9)
+- **Status**: in progress (PR 1: D1, D7, D9; PR 2: D10)
 - **Date**: 2026-12-28
 - **Author**: vgsml, with Claude
 
@@ -205,7 +205,9 @@ it does not, one of them loads next.
   break it. A transaction that has written passes the caches by already (`wrote_in_transaction`), but that flag does
   not cover the shaping and the migration, which take locks on the transaction's connection. One flag for all of
   them, set before the first such statement, the appender's writes and the server-side commit's `UPDLOCK`
-  included; with it set, a call reads for itself.
+  included; with it set, a call reads for itself. As built it is two: the shaping sets `wrote_in_transaction`, and
+  the appender a second flag, `holds_server_locks`, which skips only the waiting. A commit reads its stats after its
+  data files are appended, and passing the cache by there would read every table's stats on each commit.
 - **The wait ends** when the loader finishes or fails, when the waiting query is interrupted, or after 30 seconds;
   after that the caller reads for itself. The limit is only a guard against a cycle nobody foresaw.
 - **An error is the loader's alone.** A cancelled query or a lost connection says nothing about the others: they
@@ -243,7 +245,7 @@ of a call, through `malloc`, and is not counted. What DuckLake then keeps is cou
   mirror, with the verify switch on.
 - **Lifetimes.** ASan on Linux: DETACH and closing the instance while another connection reads the catalog,
   and eviction in the middle of an update, with `make test-concurrent`'s writers.
-- **One load.** Sixteen connections ask for the catalog of a freshly attached lake at once: the trace shows one
+- **One load** (`make test-one-load`). Sixteen connections ask for the catalog of a freshly attached lake at once: the trace shows one
   `HISTORY` statement. The same after an eviction, and for the stats' full read. The loader is cancelled in the
   middle: another takes over and nobody else fails.
 - **No cycle.** One connection shapes or writes and then loads the catalog while another's load is blocked on its

@@ -793,8 +793,10 @@ DuckLakeCatalogInfo MSSQLMetadataManager::LoadCatalog(DuckLakeSnapshot snapshot)
 	const auto schema = SchemaIdentifier();
 
 	auto read = [&](CatalogRead what, const string &params, const string &declarations) {
+		// the comment names the read in the trace; it does not reach the server
 		auto query = StringUtil::Format(
-		    "SELECT * FROM mssql_scan_params_unsafe({METADATA_CATALOG_NAME_LITERAL}, %s, {%s}, %s, columns := {%s})",
+		    "SELECT * %sFROM mssql_scan_params_unsafe({METADATA_CATALOG_NAME_LITERAL}, %s, {%s}, %s, columns := {%s})",
+		    what == CatalogRead::HISTORY ? "/* catalog history */ " : "",
 		    SQLString(CatalogStatement(schema, v1_1, what)), params, SQLString(declarations), CATALOG_COLUMNS);
 		auto result = Query(snapshot, query);
 		if (result->HasError()) {
@@ -802,7 +804,9 @@ DuckLakeCatalogInfo MSSQLMetadataManager::LoadCatalog(DuckLakeSnapshot snapshot)
 		}
 		return ReadCatalogRows(*result);
 	};
+	LoadTurn turn;
 	auto at_snapshot = [&]() {
+		turn.End(); // this read is the caller's alone, nobody waits for it
 		auto rows = read(CatalogRead::AT_SNAPSHOT, "'s': {SNAPSHOT_ID}", "@s BIGINT");
 		vector<reference<const CatalogRow>> refs(rows.begin(), rows.end());
 		return AssembleCatalog(refs, snapshot.snapshot_id, base_data_path, separator, v1_1);
@@ -810,8 +814,9 @@ DuckLakeCatalogInfo MSSQLMetadataManager::LoadCatalog(DuckLakeSnapshot snapshot)
 
 	// A transaction that has written reads its own uncommitted rows on its connection: those are not
 	// the committed history the mirror holds, so it reads at its snapshot and leaves the mirror be.
+	EnsureReady();
 	auto client_context = transaction.context.lock();
-	if (CatalogMirrorDisabled() || wrote_in_transaction || !client_context) {
+	if (CatalogMirrorDisabled() || wrote_in_transaction || !client_context || !load_gates) {
 		return at_snapshot();
 	}
 	auto &cache = ObjectCache::GetObjectCache(*client_context);
@@ -820,13 +825,13 @@ DuckLakeCatalogInfo MSSQLMetadataManager::LoadCatalog(DuckLakeSnapshot snapshot)
 
 	bool full;
 	bool held;
+	bool answerable;
 	idx_t as_of;
 	int64_t known_count, known_checksum;
-	{
+	auto look = [&]() {
 		std::lock_guard<std::mutex> guard(mirror->lock);
-		if (mirror->over_budget) {
-			return at_snapshot();
-		}
+		// a snapshot before the oldest one kept is not the mirror's to answer, caught up or not
+		answerable = !mirror->over_budget && !(mirror->loaded && snapshot.snapshot_id < mirror->base);
 		// held: the rows of every snapshot up to as_of. A flush or a compaction asks for older schema
 		// versions, one per table - only whether the inlined tables moved is read for those
 		held = mirror->loaded && snapshot.snapshot_id >= mirror->base && snapshot.snapshot_id <= mirror->as_of;
@@ -834,6 +839,27 @@ DuckLakeCatalogInfo MSSQLMetadataManager::LoadCatalog(DuckLakeSnapshot snapshot)
 		as_of = mirror->as_of;
 		known_count = mirror->inlined_count;
 		known_checksum = mirror->inlined_checksum;
+	};
+	// One connection at a time reads what the mirror lacks, the rest wait and look again (specs/026 D10). Every caller
+	// makes the fingerprint read of a held snapshot itself: the inlined tables change without a snapshot, and a read
+	// begun before this call may miss one the caller has just registered.
+	const auto deadline = LoadGate::Deadline();
+	for (look(); answerable && !held && !turn && !holds_server_locks; look()) {
+		switch (load_gates->mirror.Enter(*client_context, deadline)) {
+		case LoadGate::Entry::TURN:
+			turn.Take(load_gates->mirror); // and look once more: a load may have ended just before
+			break;
+		case LoadGate::Entry::LOADED:
+			break;
+		case LoadGate::Entry::GAVE_UP:
+			return at_snapshot();
+		}
+	}
+	if (!answerable) {
+		return at_snapshot();
+	}
+	if (held) {
+		turn.End();
 	}
 
 	// the round trip runs without the lock: a reader waiting on the server never holds up the rest
@@ -857,8 +883,9 @@ DuckLakeCatalogInfo MSSQLMetadataManager::LoadCatalog(DuckLakeSnapshot snapshot)
 	const auto checksum = meta->ids[3];
 	rows.erase(meta);
 
-	std::lock_guard<std::mutex> guard(mirror->lock);
+	std::unique_lock<std::mutex> guard(mirror->lock);
 	if (mirror->over_budget) {
+		guard.unlock();
 		return at_snapshot();
 	}
 	const bool inlined_changed = count != mirror->inlined_count || checksum != mirror->inlined_checksum;
@@ -885,11 +912,13 @@ DuckLakeCatalogInfo MSSQLMetadataManager::LoadCatalog(DuckLakeSnapshot snapshot)
 		mirror->over_budget = true;
 		mirror->rows.clear();
 		mirror->index.clear();
+		guard.unlock();
 		return at_snapshot();
 	}
 	if (snapshot.snapshot_id >= mirror->base && snapshot.snapshot_id <= mirror->as_of) {
 		return AssembleCatalog(mirror->Rows(), snapshot.snapshot_id, base_data_path, separator, v1_1);
 	}
+	guard.unlock();
 	// a snapshot past what the server just said is the latest, or before the oldest: not ours to answer
 	return at_snapshot();
 }
