@@ -659,6 +659,13 @@ changed: the 1.1 tables they add columns to (when they add any), the tables META
 and the inlined tables they rename columns in - listed before the rename. Nothing else leaves the
 cache: a schema-wide clear would throw the preload away.
 
+**Found after v0.2.0: parallel scans mixed their constants.** The parameters of the file-list statement were
+collected in a member of the manager, which all scans of a transaction share, and DuckDB initializes scans in
+parallel. A query with several filtered scans of file-backed tables could prune one scan's files by another's
+constant: a wrong answer without an error (115 of 400 runs of one three-scan query), or `Must declare the scalar
+variable "@p2"`. The state now belongs to the one build, tied to its thread; `parallel_scans.test` holds it.
+v0.2.0 has the bug; `SET threads = 1` or `MSSQL_DUCKLAKE_NO_SERVER_FILE_LIST=1` avoids it there.
+
 **Not kept: query hints on the file list.** Each new file-list shape compiles in ~11 ms on SQL
 Server (postgres plans in ~1), whatever the hint: `MAXDOP 1`, `KEEPFIXED PLAN`, both, `FORCE ORDER`
 all 55–59 ms for the same five shapes on a cold plan cache, 1.7–2.0 ms a call after. It is the
