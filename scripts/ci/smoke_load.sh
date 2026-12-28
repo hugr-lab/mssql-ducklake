@@ -7,7 +7,9 @@
 #      embedded ducklake;
 #   2. without mssql (autoload off), LOAD fails with OUR gate message;
 #   3. with STOCK ducklake loaded first (INSTALL from the official repository - needs network;
-#      skipped with a note when offline), LOAD fails with OUR exclusion message.
+#      skipped with a note when offline), LOAD fails with OUR exclusion message;
+#   4. installed from a user-added extension repository (a local one here), LOAD ... FROM brings mssql
+#      in from the same repository, and without mssql there the message names that repository.
 #
 #   scripts/ci/smoke_load.sh [<extension file>] [<duckdb binary>] [<mssql extension file>]
 set -euo pipefail
@@ -67,4 +69,43 @@ else
 	exclusion="exclusion gate NOT checked (INSTALL ducklake unavailable - offline?)"
 fi
 
-echo "smoke_load: ok (lake sum=3; deps gate refuses without mssql; $exclusion; size $(wc -c <"$ext_abs" | tr -d ' ') bytes)"
+# 4. a user-added extension repository. HOME is the scratch directory: that is where DuckDB keeps the
+# repositories and what is installed from them. The key is DuckDB's own test key - CREATE wants a valid
+# one, and -unsigned skips the signatures themselves
+key='MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAt9+KeDkWJa7SiBb7AMdXAPV2qpRunztoC2c7DtRmN9+Lq2YQm4rMQmmAQcwyxTxcK8vwPKOiE4mLMwmQMvTty9tL+buREfvg5KJ+FY3Bv05cZYsf7VuYgUDcw41zSEE5W1thh5PiafcrMn7CPF0jN0oFfVvAHB/fAM0yaZGPKs3WYqnHAHa6v/cVMeiWZ/lQORCBqqL2hii1fEiuIqw6AOEoZVsN0/lqm7GfnD899zrzLOPRuP4YFg46drL1UyNdg+4TquJ2OV9kR4CAfdGRexqHFWLmoxkTfnUxJ4yL+gkV57K1H+smEdKrDhDX68pEFM/34E2eVKZoRU/0paxDZQIDAQAB'
+platform="$("$duckdb_abs" -csv -noheader -c "PRAGMA platform")"
+version="$("$duckdb_abs" -csv -noheader -c "SELECT library_version FROM pragma_version()")"
+source_id="$("$duckdb_abs" -csv -noheader -c "SELECT source_id FROM pragma_version()")"
+mkdir -p "$tmp/home"
+for v in "$version" "$source_id"; do
+	mkdir -p "$tmp/repo/$v/$platform"
+	cp "$tmp"/*.duckdb_extension "$tmp/repo/$v/$platform/"
+	gzip "$tmp/repo/$v/$platform"/*.duckdb_extension
+done
+HOME="$tmp/home" "$duckdb_abs" -unsigned -c "
+SET allow_extension_repositories = 'allowed';
+CREATE EXTENSION REPOSITORY smoke WITH PREFIX '$tmp/repo' USING PUBLIC KEY '$key';
+INSTALL mssql_ducklake FROM smoke;" >/dev/null
+neg="$(HOME="$tmp/home" "$duckdb_abs" -unsigned -c "
+SET autoinstall_known_extensions = false;
+LOAD mssql_ducklake FROM smoke;" 2>&1)" && {
+	echo "smoke_load: LOAD FROM a repository succeeded without mssql" >&2
+	exit 1
+}
+grep -q "INSTALL mssql FROM smoke; LOAD mssql FROM smoke;" <<<"$neg" || {
+	echo "smoke_load: the gate's message does not name the repository:" >&2
+	echo "$neg" >&2
+	exit 1
+}
+rep="$(HOME="$tmp/home" "$duckdb_abs" -unsigned -csv -noheader -c "
+SET allow_extension_repositories = 'allowed';
+INSTALL mssql FROM smoke;
+LOAD mssql_ducklake FROM smoke;
+SELECT 'mssql_loaded=' || loaded FROM duckdb_extensions() WHERE extension_name = 'mssql';" 2>&1)" || {
+	echo "smoke_load: LOAD FROM a repository did not bring mssql in:" >&2
+	echo "$rep" >&2
+	exit 1
+}
+grep -q '^mssql_loaded=true$' <<<"$rep" || { echo "smoke_load: mssql is not loaded: $rep" >&2; exit 1; }
+
+echo "smoke_load: ok (lake sum=3; deps gate refuses without mssql; $exclusion; a repository's LOAD brings mssql in; size $(wc -c <"$ext_abs" | tr -d ' ') bytes)"
