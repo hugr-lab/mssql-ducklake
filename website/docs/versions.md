@@ -27,7 +27,7 @@ one. It brings several fixes that this extension relies on:
 
 **The DuckDB v1.5.6 line** stays on v0.1.2 of this extension: DuckLake `v1.5-variegata`, catalog
 format 1.0, mssql v0.2.5 or newer. The community repository serves the build that matches the
-DuckDB you run. A catalog made by v0.1.x attaches to v0.2.0 as it is, at format 1.0. It moves to 1.1
+DuckDB you run. A catalog made by v0.1.x attaches to v0.2.x as it is, at format 1.0. It moves to 1.1
 only when asked to ([Releases](./releases.md)).
 
 ### Documentation versions

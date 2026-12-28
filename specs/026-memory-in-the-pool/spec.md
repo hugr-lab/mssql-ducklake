@@ -261,7 +261,8 @@ of a call, through `malloc`, and is not counted. What DuckLake then keeps is cou
   runs, reads the whole history of tags and needs more memory than the mirror (measured with both caches off).
 - **Lifetimes** (`make test-one-load`). Eight readers of old versions and a writer, while `memory_limit` drops the
   caches and a lake is detached and attached again: no wrong answer, and no error but DuckDB's own of memory or of the
-  lake that is gone.
+  lake that is gone. Run by hand with AddressSanitizer on Linux (arm64, the host and both extensions built with it):
+  clean. Not part of the CI.
 - **One load** (`make test-one-load`). Sixteen connections ask for the catalog of a freshly attached lake at once: the trace shows one
   `HISTORY` statement. The same after an eviction, and for the stats' full read. The loader is cancelled in the
   middle: another takes over and nobody else fails.

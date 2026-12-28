@@ -31,7 +31,7 @@ ATTACH 'ducklake:mssql:Server=host,1433;Database=lake_meta;User Id=…;Password=
 
 **Status: experimental.** Installable with `INSTALL mssql_ducklake FROM community`:
 
-- v0.2.0 for DuckDB v2.0.1, with DuckLake catalog format 1.1;
+- v0.2.1 for DuckDB v2.0.1, with DuckLake catalog format 1.1;
 - v0.1.2 for DuckDB v1.5.6.
 
 In place:
