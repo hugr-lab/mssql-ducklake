@@ -1,0 +1,56 @@
+# name: test/sql/integration/parallel_scans.test
+# description: scans of one transaction build their file lists at the same time, each with its own constants (specs/015)
+# group: [integration]
+
+require-env MSSQL_DUCKLAKE_TEST_DSN
+
+require parquet
+
+statement ok
+SET autoload_known_extensions = false;
+
+statement ok
+SET threads = 8;
+
+statement ok
+LOAD '__BUILD_DIRECTORY__/extension/mssql/mssql.duckdb_extension';
+
+statement ok
+LOAD '__BUILD_DIRECTORY__/extension/mssql_ducklake/mssql_ducklake.duckdb_extension';
+
+statement ok
+ATTACH '${MSSQL_DUCKLAKE_TEST_DSN}' AS srv (TYPE mssql);
+
+statement ok
+SELECT mssql_exec('srv', '
+DECLARE @sql NVARCHAR(MAX) = N'''';
+SELECT @sql += N''DROP TABLE '' + QUOTENAME(s.name) + N''.'' + QUOTENAME(t.name) + N'';''
+FROM sys.tables t JOIN sys.schemas s ON s.schema_id = t.schema_id WHERE s.name = ''parallel_scans'';
+EXEC sp_executesql @sql;
+IF SCHEMA_ID(''parallel_scans'') IS NULL EXEC(''CREATE SCHEMA parallel_scans'');');
+
+statement ok
+ATTACH 'ducklake:mssql:${MSSQL_DUCKLAKE_TEST_DSN}' AS lake (DATA_PATH '__TEST_DIR__/parallel_scans', METADATA_SCHEMA 'parallel_scans');
+
+# two files, apart in both columns: a constant that ends up in another scan's statement prunes the wrong one
+statement ok
+CREATE TABLE lake.t(i BIGINT, v VARCHAR);
+
+statement ok
+INSERT INTO lake.t SELECT r, 'a' || r FROM range(100) t(r);
+
+statement ok
+INSERT INTO lake.t SELECT 1000 + r, 'z' || r FROM range(100) t(r);
+
+loop i 0 100
+
+query IIIII
+SELECT (SELECT count(*) FROM lake.t WHERE i >= 1000),
+       (SELECT count(*) FROM lake.t WHERE i < 100),
+       (SELECT count(*) FROM lake.t WHERE v >= 'z'),
+       (SELECT count(*) FROM lake.t WHERE v < 'b' AND i < 50),
+       (SELECT count(*) FROM lake.t WHERE i = 1007);
+----
+100	100	100	50	1
+
+endloop

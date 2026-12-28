@@ -427,16 +427,52 @@ FileListOutcome FileListToTSQL(string &query) {
 	return IsAscii(outside_n_literals) ? FileListOutcome::TSQL : FileListOutcome::KNOWN_LIMIT;
 }
 
+//! The parameters one server-side file list collects as it is built: the name, the value as a DuckDB literal (for the
+//! params STRUCT), and its T-SQL declaration.
+struct FileListParameter {
+	string name;
+	string value;
+	string declaration;
+};
+
+//! One GenerateFileListQuery at work. DuckLake's builder calls the casts below on the thread it runs on, and that
+//! thread is all that ties them to the call: the scans of one transaction share the manager and build their lists in
+//! parallel, so anything kept on the manager would mix the constants of one scan into the statement of another.
+class FileListBuild {
+public:
+	FileListBuild() : outer(current) {
+		current = this;
+	}
+	~FileListBuild() {
+		current = outer;
+	}
+	FileListBuild(const FileListBuild &) = delete;
+	FileListBuild &operator=(const FileListBuild &) = delete;
+
+	//! The build under way on this thread, if any
+	static optional_ptr<FileListBuild> Current() {
+		return current;
+	}
+	string Add(const string &value, const string &declaration) {
+		auto name = "p" + to_string(parameters.size() + 1);
+		parameters.push_back({name, value, declaration});
+		return "@" + name;
+	}
+
+	vector<FileListParameter> parameters;
+
+private:
+	optional_ptr<FileListBuild> outer;
+	static thread_local optional_ptr<FileListBuild> current;
+};
+
+thread_local optional_ptr<FileListBuild> FileListBuild::current;
+
 } // namespace
 
-string MSSQLMetadataManager::AddFileListParameter(const string &value, const string &declaration) {
-	auto name = "p" + to_string(file_list_parameters.size() + 1);
-	file_list_parameters.push_back({name, value, declaration});
-	return "@" + name;
-}
-
 string MSSQLMetadataManager::CastValueToTarget(const Value &value, const LogicalType &type) {
-	if (!building_tsql_file_list) {
+	auto build = FileListBuild::Current();
+	if (!build) {
 		// DuckLake's own, for the catalog path - repeated rather than called, because the base keeps
 		// it private. Re-audit at a ducklake bump (DuckLakeMetadataManager::CastValueToTarget).
 		auto finite = (value.type().id() != LogicalTypeId::FLOAT && value.type().id() != LogicalTypeId::DOUBLE) ||
@@ -479,16 +515,16 @@ string MSSQLMetadataManager::CastValueToTarget(const Value &value, const Logical
 		}
 		// passed as text and converted by the declaration, so the value is the server's reading of
 		// exactly the text DuckDB printed - the same reading the stats strings get
-		return AddFileListParameter(SQLString::ToString(text), target.type);
+		return build->Add(SQLString::ToString(text), target.type);
 	}
 	if (type.id() == LogicalTypeId::VARCHAR || type.id() == LogicalTypeId::UUID) {
-		return AddFileListParameter(SQLString::ToString(text), "NVARCHAR(MAX)");
+		return build->Add(SQLString::ToString(text), "NVARCHAR(MAX)");
 	}
 	return string();
 }
 
 string MSSQLMetadataManager::CastStatsToTarget(const string &stats, const LogicalType &type, StatsCastType cast_type) {
-	if (!building_tsql_file_list) {
+	if (!FileListBuild::Current()) {
 		// DuckLake's own, repeated for the same reason (DuckLakeMetadataManager::CastStatsToTarget)
 		if (RequiresValueComparison(type)) {
 			return "TRY_CAST(" + stats + " AS " + type.ToString() + ")";
@@ -535,32 +571,27 @@ string MSSQLMetadataManager::GenerateFileListQuery(DuckLakeTableEntry &table, Du
 	// DuckLake's builder, with the schema as the server names it and our casts (its constants
 	// parameters). Its stats CTE bodies (GenerateFileColumnStatsCTEBody) carry the column id and the
 	// table id as literals; both become parameters below, so the statement's text is one per shape.
-	file_list_parameters.clear();
+	vector<FileListParameter> parameters;
 	string query;
-	building_tsql_file_list = true;
-	try {
+	{
+		FileListBuild build;
 		query = DuckLakeMetadataManager::GenerateFileListQuery(table, snapshot, filter_info, dynamic_filters,
 		                                                       runtime_filter_stats_columns, file_list_type,
 		                                                       "{METADATA_SCHEMA_ESCAPED}");
-	} catch (...) {
-		building_tsql_file_list = false;
-		throw;
-	}
-	building_tsql_file_list = false;
-	{
 		const std::regex cte_filter("WHERE column_id = (\\d+) AND table_id = " + to_string(table.GetTableId().index) +
 		                            "\\b");
 		string rewritten;
 		auto last = query.cbegin();
 		for (std::sregex_iterator it(query.begin(), query.end(), cte_filter), end; it != end; ++it) {
 			rewritten.append(last, (*it)[0].first);
-			auto column = AddFileListParameter((*it)[1].str(), "BIGINT");
+			auto column = build.Add((*it)[1].str(), "BIGINT");
 			rewritten += "WHERE column_id = " + column + " AND table_id = @table_id";
 			last = (*it)[0].second;
 		}
 		rewritten.append(last, query.cend());
 		query = std::move(rewritten);
-	}
+		parameters = std::move(build.parameters);
+	} // the catalog path below is DuckDB SQL: the casts are DuckLake's again
 	auto outcome = FileListToTSQL(query);
 	if (outcome == FileListOutcome::KNOWN_LIMIT) {
 		return catalog_path();
@@ -581,7 +612,7 @@ string MSSQLMetadataManager::GenerateFileListQuery(DuckLakeTableEntry &table, Du
 
 	string params = "'snapshot': {SNAPSHOT_ID}, 'table_id': " + table_id;
 	string declarations = "@snapshot BIGINT, @table_id BIGINT";
-	for (auto &parameter : file_list_parameters) {
+	for (auto &parameter : parameters) {
 		params += ", '" + parameter.name + "': " + parameter.value;
 		declarations += ", @" + parameter.name + " " + parameter.declaration;
 	}
