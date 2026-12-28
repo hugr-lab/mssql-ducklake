@@ -100,7 +100,7 @@ jobs:
           body: |
             ## mssql_ducklake ${{ github.ref_name }} — DuckLake on SQL Server
 
-            Built for DuckDB **2.0**; embeds DuckLake at the pin named in
+            Built for DuckDB **v2.0.1**; embeds DuckLake at the pin named in
             [Versions](https://hugr-lab.github.io/mssql-ducklake/versions/); needs the mssql
             extension built for the same DuckDB at runtime. What is in this release, and what is not:
             [release notes](https://hugr-lab.github.io/mssql-ducklake/releases/) ·
@@ -114,8 +114,9 @@ jobs:
             LOAD mssql_ducklake;
             ```
 
-            or, from a downloaded binary: `INSTALL 'mssql_ducklake-${{ needs.guard.outputs.version }}-<platform>.duckdb_extension';`
-            (`duckdb -unsigned` for a binary the community repository has not signed).
+            or, from a downloaded binary: rename it to `mssql_ducklake.duckdb_extension` first, since DuckDB takes the
+            extension's name from the file's. Then `LOAD '/path/to/mssql_ducklake.duckdb_extension';` in a DuckDB started
+            with `duckdb -unsigned`.
 
             ### Verify
 

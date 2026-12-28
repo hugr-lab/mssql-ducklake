@@ -8,6 +8,33 @@ sidebar_position: 8
 Versions of this documentation follow the releases: the dropdown shows the docs of each tag, and
 *Next* is what is being written for the coming one.
 
+## v0.2.1 — wrong results fixed, memory in DuckDB's pool
+
+DuckDB **v2.0.1**, the same DuckLake `dcf71031` as v0.2.0, the mssql extension **v0.3.0** or newer.
+
+**Upgrade from v0.2.0: it can return wrong results.** A query that scans several DuckLake tables, or one table several
+times, could prune files with another scan's filter values when the scans ran in parallel. The result was then missing
+rows, or the query failed with an error about a parameter such as `@p2`. The files and the catalog are not damaged. But
+a statement that writes what such a query reads (`INSERT … SELECT`, `MERGE`, `UPDATE … FROM`) may have written an
+incomplete result: check the ones that joined DuckLake tables. If you cannot upgrade yet, `SET threads = 1` avoids the
+bug. v0.1.x does not have it.
+
+**Memory** ([Performance](./performance.md#memory)).
+- **The catalog mirror and the table statistics are in DuckDB's buffer pool.** They count towards `memory_limit`, and
+  DuckDB drops them when it needs the memory. Before, the mirror was not counted and never given up. It also takes about
+  a third of the memory it did.
+- **A cache never fails a query.** If its memory is refused, the query reads from SQL Server instead.
+- **Nothing is kept after a `DETACH`** once another lake is attached or used.
+- **The extension allocates through DuckDB's own allocator**, embedded DuckLake included.
+
+**One connection loads the catalog, the others wait for it.** Before, connections that needed it at the same time each
+read the whole of it.
+
+`mssql_ducklake_catalog_info('lake')` has new rows of the kind `cache`: the sizes of the caches, and how often each was
+dropped.
+
+**Nothing to do for an existing catalog**: its shape is that of v0.2.0.
+
 ## v0.2.0 — the DuckDB 2.0 line
 
 DuckDB **v2.0.0** or **v2.0.1**, a build for each, DuckLake `main` embedded at `dcf71031` (catalog format **1.1**), the mssql
