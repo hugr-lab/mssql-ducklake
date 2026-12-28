@@ -196,6 +196,16 @@ test-allocator:
 	    test/cpp/test_loadable_allocator.cpp $(ALLOCATOR_TEST_LINK) -o build/test/test_loadable_allocator
 	build/test/test_loadable_allocator "$$(mktemp -d)"
 
+# specs/026 D10: many connections, one load. Needs a release build and the SQL Server of the integration suite.
+.PHONY: test-one-load
+test-one-load: export MSSQL_DUCKLAKE_TEST_DSN := $(MSSQL_DUCKLAKE_TEST_DSN)
+test-one-load:
+	@test -f build/release/src/libduckdb_static.a || { echo "build first: GEN=ninja make"; exit 1; }
+	@mkdir -p build/test
+	$(CXX) -std=c++17 -pthread -Wno-deprecated-declarations -I duckdb/src/include \
+	    test/cpp/test_one_load.cpp $(ALLOCATOR_TEST_LINK) -o build/test/test_one_load
+	build/test/test_one_load "$$(mktemp -d)"
+
 .PHONY: vcpkg-setup
 vcpkg-setup:
 	@test -d vcpkg || git clone https://github.com/microsoft/vcpkg.git vcpkg
