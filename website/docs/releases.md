@@ -19,6 +19,15 @@ a statement that writes what such a query reads (`INSERT … SELECT`, `MERGE`, `
 incomplete result: check the ones that joined DuckLake tables. If you cannot upgrade yet, `SET threads = 1` avoids the
 bug. v0.1.x does not have it.
 
+**`INSTALL` does not replace an installed v0.2.0.** Force it, then start DuckDB again:
+
+```sql
+FORCE INSTALL mssql_ducklake FROM community;
+```
+
+`SELECT mssql_ducklake_version();` must then say `0.2.1`. If it still says `0.2.0`, the community repository does not
+have the new build yet: take it from the [GitHub release](https://github.com/hugr-lab/mssql-ducklake/releases/tag/v0.2.1).
+
 **Memory** ([Performance](./performance.md#memory)).
 - **The catalog mirror and the table statistics are in DuckDB's buffer pool.** They count towards `memory_limit`, and
   DuckDB drops them when it needs the memory. Before, the mirror was not counted and never given up. It also takes about
