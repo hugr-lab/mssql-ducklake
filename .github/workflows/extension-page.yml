@@ -1,0 +1,15 @@
+name: Extension page
+
+# docs/extension-page/ is this extension's page on hugr-lab.com/extensions. The site takes it from the
+# tag of the latest release; the rules it is checked by are those of hugr-lab/extensions.
+on:
+  push:
+    branches: [main]
+    paths: [docs/extension-page/**]
+  pull_request:
+    paths: [docs/extension-page/**]
+permissions:
+  contents: read
+jobs:
+  check:
+    uses: hugr-lab/extensions/.github/workflows/check-page.yml@main
