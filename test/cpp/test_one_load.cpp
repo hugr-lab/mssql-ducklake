@@ -288,10 +288,12 @@ int main(int argc, char **argv) {
 				const auto error = Clean(result->GetError());
 				// the advice DuckDB ends each of its memory errors with; DuckLake wraps what stands before it
 				const bool memory = error.find("Increasing the memory limit") != std::string::npos;
-				// what DuckDB says of a catalog that is not there, asked for AT a version
+				// what DuckDB says of a catalog that is not there: asked for AT a version, by its name, or by the name
+				// of the metadata catalog DuckLake attaches for it, when the lake goes in the middle of the statement
 				const bool detached = sql.find("gone.") != std::string::npos &&
 				                      (error.find("does not support time travel") != std::string::npos ||
-				                       error.find("\"gone") != std::string::npos);
+				                       error.find("\"gone") != std::string::npos ||
+				                       error.find("\"__ducklake_metadata_gone\" does not exist") != std::string::npos);
 				if (memory || detached) {
 					std::this_thread::sleep_for(std::chrono::milliseconds(5));
 					excused++;
