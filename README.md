@@ -19,6 +19,7 @@ performance against the PostgreSQL backend, settings, limitations, troubleshooti
 ```sql
 INSTALL mssql FROM community;
 INSTALL mssql_ducklake FROM community;
+LOAD mssql;
 LOAD mssql_ducklake;
 ATTACH 'ducklake:mssql:Server=host,1433;Database=lake_meta;User Id=…;Password=…' AS lake (DATA_PATH 's3://…');
 ```

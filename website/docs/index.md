@@ -15,6 +15,7 @@ PostgreSQL and SQLite ones; the manager talks to the server through the
 ```sql
 INSTALL mssql FROM community;
 INSTALL mssql_ducklake FROM community;
+LOAD mssql;
 LOAD mssql_ducklake;
 
 ATTACH 'ducklake:mssql:Server=host,1433;Database=lake_meta;User Id=…;Password=…' AS lake
