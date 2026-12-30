@@ -7,10 +7,10 @@ sidebar_position: 2
 
 ### Prerequisites
 
-- DuckDB **v2.0.1**. On DuckDB v1.5.6, `INSTALL` gives v0.1.2 of this extension instead
-  ([Versions](./versions.md)).
+- DuckDB **v2.0.1**. On DuckDB v1.5.6, the community repository gives v0.1.2 of this extension
+  instead ([Versions](./versions.md)).
 - The **mssql extension v0.3.0 or newer**, which is the mssql build for DuckDB 2.0.
-  `INSTALL mssql FROM community` installs the right one for your DuckDB, and
+  Installing it as below gives the right one for your DuckDB, and
   `SELECT mssql_version()` shows which one is loaded.
   - Since v0.3.0 the mssql extension verifies the server's TLS certificate by default.
   - A server on a self-signed certificate, such as a local Docker one, needs
@@ -22,11 +22,37 @@ sidebar_position: 2
 
 ### Step 1: install and load
 
+#### From the community repository
+
 ```sql
 INSTALL mssql FROM community;
 INSTALL mssql_ducklake FROM community;
-LOAD mssql_ducklake;          -- loads mssql as well, and refuses if stock ducklake is already loaded
+LOAD mssql_ducklake;          -- loads mssql as well
 ```
+
+#### From our repository
+
+Use it for release candidates, early access, and a release that the community repository does not have
+yet. It serves DuckDB v2.0.1:
+
+```sql
+SET allow_extension_repositories = 'allowed';
+CREATE EXTENSION REPOSITORY hugr WITH PREFIX 'https://extensions.hugr-lab.com/stable';
+INSTALL mssql FROM hugr;
+INSTALL mssql_ducklake FROM hugr;
+LOAD mssql_ducklake FROM hugr;   -- loads mssql as well
+```
+
+- **This installs the latest release.** For a release candidate name its tag, listed on the extension's
+  GitHub releases page: `FORCE INSTALL mssql FROM hugr VERSION '<tag>';`.
+- **`INSTALL` keeps a version that is already installed.** `FORCE INSTALL` replaces it.
+- **`CREATE EXTENSION REPOSITORY` and `INSTALL` are needed once per machine**: DuckDB remembers the
+  repository and its signing key. A new session needs only the `LOAD`.
+- **`SET allow_extension_repositories` is only for `CREATE EXTENSION REPOSITORY`.** A later `INSTALL` or
+  `LOAD` does not need it.
+- **`LOAD` needs `FROM hugr`.** Without it, DuckDB looks only for core and community extensions.
+
+#### Beside the stock ducklake
 
 Two rules that come from embedding DuckLake:
 

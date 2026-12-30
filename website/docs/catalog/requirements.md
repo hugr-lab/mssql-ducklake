@@ -34,7 +34,8 @@ default schema regardless, and a login that must write elsewhere names its schem
 ### Client
 
 - DuckDB **v2.0.1**. The extension is built for that release line and ships through the DuckDB
-  community extensions repository. On DuckDB v1.5.6 the repository serves v0.1.2.
+  community extensions repository; on DuckDB v1.5.6 it serves v0.1.2. Release candidates come from
+  [our own repository](../getting-started.md#from-our-repository).
 - The mssql extension **v0.3.0 or newer** on DuckDB 2.0; v0.1.2 on 1.5.6 needs v0.2.5 or newer
   ([Versions](../versions.md)).
 - Not WebAssembly: the mssql extension is raw TDS sockets, so neither extension has a wasm build.

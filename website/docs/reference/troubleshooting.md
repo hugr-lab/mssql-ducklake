@@ -10,9 +10,15 @@ sidebar_position: 3
 `ATTACH 'ducklake:…'` ran before `LOAD mssql_ducklake`. Start a fresh process and load
 `mssql_ducklake` first.
 
-**`mssql_ducklake needs the mssql extension`** — `INSTALL mssql FROM community; LOAD mssql;`
-then `LOAD mssql_ducklake`. The load tries to autoload mssql itself and fails with this message when
-it cannot.
+**`mssql_ducklake needs the mssql extension`** — the load could not bring mssql in by itself. Install it
+from the repository that `mssql_ducklake` came from, and load again:
+
+- from the community one, `INSTALL mssql FROM community; LOAD mssql;` and then `LOAD mssql_ducklake;`
+- from ours, `INSTALL mssql FROM hugr;` and then `LOAD mssql_ducklake FROM hugr;`
+
+**`Extension "….duckdb_extension" not found`** on `LOAD mssql_ducklake`, although it is installed — it
+was installed from our repository, and a `LOAD` without `FROM` does not look there. Use
+`LOAD mssql_ducklake FROM hugr;`.
 
 **`certificate verification failed for <host>: self-signed certificate`** on attach — since v0.3.0
 the mssql extension verifies the server's certificate by default. Add `TrustServerCertificate=yes`
