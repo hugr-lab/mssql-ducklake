@@ -33,6 +33,7 @@ docs:
   hello_world: |
     INSTALL mssql FROM community;
     INSTALL mssql_ducklake FROM community;
+    LOAD mssql;
     LOAD mssql_ducklake;
     ATTACH 'ducklake:mssql:Server=localhost,1433;Database=lake_meta;User Id=sa;Password=...;TrustServerCertificate=yes' AS lake (DATA_PATH 's3://bucket/lake/');
     CREATE TABLE lake.t AS SELECT range AS i FROM range(100);

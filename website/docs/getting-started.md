@@ -27,8 +27,12 @@ sidebar_position: 2
 ```sql
 INSTALL mssql FROM community;
 INSTALL mssql_ducklake FROM community;
-LOAD mssql_ducklake;          -- loads mssql as well
+LOAD mssql;
+LOAD mssql_ducklake;
 ```
+
+Up to v0.2.1, `LOAD mssql_ducklake` without the `LOAD mssql` before it stops with *mssql_ducklake needs the mssql
+extension*. From v0.2.2 on it loads mssql by itself.
 
 #### From our repository
 

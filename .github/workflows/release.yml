@@ -111,6 +111,7 @@ jobs:
             ```sql
             INSTALL mssql FROM community;
             INSTALL mssql_ducklake FROM community;   -- once the community build of this tag is published
+            LOAD mssql;
             LOAD mssql_ducklake;
             ```
 

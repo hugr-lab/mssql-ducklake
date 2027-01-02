@@ -85,18 +85,18 @@ string OwnRepository() {
 	return parts[parts.size() - 2];
 }
 
-//! Bring in the mssql extension: from the repository this one came from, else as DuckDB autoloads. A
-//! plain autoload never looks into a user-added repository, and only this extension's own is tried:
-//! the user has already named it, so no other key becomes trusted.
+//! Bring in the mssql extension the way the user would: LOAD mssql, FROM the user-added repository when this
+//! extension came from one. DuckDB's autoload does neither: it trusts core extensions only, so it refuses the
+//! community build, and it never looks into a user-added repository. No other repository is tried, so no other
+//! key becomes trusted. The autoload is left for a custom repository it can install from.
 bool TryLoadMssql(DatabaseInstance &db) {
-	auto repository = OwnRepository();
-	if (!repository.empty() && Settings::Get<AutoloadKnownExtensionsSetting>(db)) {
+	if (Settings::Get<AutoloadKnownExtensionsSetting>(db)) {
 		try {
 			ExtensionLoadOptions options("mssql");
-			options.repository = repository;
+			options.repository = OwnRepository();
 			ExtensionHelper::LoadExternalExtension(db, FileSystem::GetFileSystem(db), options);
 			return true;
-		} catch (std::exception &) { // NOLINT: not installed from there; the caller's error names the fix
+		} catch (std::exception &) { // NOLINT: not installed; the caller's error names the fix
 		}
 	}
 	return ExtensionHelper::TryAutoLoadExtension(db, "mssql");
